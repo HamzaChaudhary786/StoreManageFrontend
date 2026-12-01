@@ -200,7 +200,10 @@ export default function UdharScanner({
   const [customers, setCustomers] = useState<ScannerCustomer[]>(propCustomers || []);
   const [products, setProducts] = useState<ScannerProduct[]>(propProducts || []);
   const [serverConfigured, setServerConfigured] = useState<boolean>(true);
+  const [maskedKey, setMaskedKey] = useState<string | null>(null);
+  const [keySource, setKeySource] = useState<'env' | 'database' | null>(null);
   const [customApiKey, setCustomApiKey] = useState<string>('');
+  const [savingKey, setSavingKey] = useState<boolean>(false);
   const [showApiKeyBox, setShowApiKeyBox] = useState<boolean>(false);
 
   const [images, setImages] = useState<CapturedImage[]>([]);
@@ -238,22 +241,38 @@ export default function UdharScanner({
     setTargetCustomerId(initialCustomerId);
   }, [initialCustomerId]);
 
-  useEffect(() => {
+  const refreshScannerStatus = useCallback(async () => {
     try {
-      const savedKey = localStorage.getItem('freshmart_gemini_key');
-      if (savedKey) setCustomApiKey(savedKey);
+      const statusRes = await api.get('/customers/scanner/status');
+      const configured = Boolean(statusRes.data?.configured);
+      setServerConfigured(configured);
+      setMaskedKey(statusRes.data?.maskedKey || null);
+      setKeySource(statusRes.data?.source || null);
+      if (configured) {
+        setShowApiKeyBox(false);
+        setCustomApiKey('');
+        try {
+          localStorage.removeItem('freshmart_gemini_key');
+        } catch {
+          // ignore
+        }
+      } else {
+        setShowApiKeyBox(true);
+        try {
+          const savedKey = localStorage.getItem('freshmart_gemini_key');
+          if (savedKey) setCustomApiKey(savedKey);
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // ignore
     }
+  }, []);
 
+  useEffect(() => {
     const init = async () => {
-      try {
-        const statusRes = await api.get('/customers/scanner/status');
-        setServerConfigured(Boolean(statusRes.data?.configured));
-        if (!statusRes.data?.configured) setShowApiKeyBox(true);
-      } catch {
-        // ignore
-      }
+      await refreshScannerStatus();
 
       if (!propCustomers || !propProducts) {
         try {
@@ -269,7 +288,51 @@ export default function UdharScanner({
       }
     };
     init();
-  }, [propCustomers, propProducts]);
+  }, [propCustomers, propProducts, refreshScannerStatus]);
+
+  const handleSaveApiKey = async () => {
+    const key = customApiKey.trim();
+    if (!key) {
+      toast.error('Please enter your Gemini API key first.');
+      return;
+    }
+    setSavingKey(true);
+    try {
+      const res = await api.post('/customers/scanner/config', { apiKey: key });
+      setServerConfigured(Boolean(res.data?.configured ?? true));
+      setMaskedKey(res.data?.maskedKey || null);
+      setKeySource(res.data?.source || 'database');
+      setShowApiKeyBox(false);
+      setCustomApiKey('');
+      try {
+        localStorage.removeItem('freshmart_gemini_key');
+      } catch {
+        // ignore
+      }
+      toast.success('Gemini API Key permanently saved! Ab Web aur Mobile pe dobara nahi lagani paregi.');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to save Gemini API Key');
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleRemoveSavedKey = async () => {
+    setSavingKey(true);
+    try {
+      const res = await api.delete('/customers/scanner/config');
+      const configured = Boolean(res.data?.configured);
+      setServerConfigured(configured);
+      setMaskedKey(res.data?.maskedKey || null);
+      setKeySource(res.data?.source || null);
+      setShowApiKeyBox(!configured);
+      toast.success('Database key removed.');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to remove key');
+    } finally {
+      setSavingKey(false);
+    }
+  };
 
   const handleFilesAdded = useCallback(async (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
@@ -416,6 +479,10 @@ export default function UdharScanner({
       setHasScanned(true);
       setReviewFilter('all');
 
+      if (res.data.savedToServer) {
+        await refreshScannerStatus();
+      }
+
       const dupPhotos = (res.data.imageAnalyses || []).filter(
         (a: any) => a.isExactDuplicatePhoto || a.isContentDuplicatePhoto || a.isDuplicateInBatch
       );
@@ -431,11 +498,12 @@ export default function UdharScanner({
       }
     } catch (err: any) {
       const code = err?.response?.data?.code;
-      if (code === 'GEMINI_API_KEY_MISSING') {
+      const errMsg = String(err?.response?.data?.message || '');
+      if (code === 'GEMINI_API_KEY_MISSING' || errMsg.toLowerCase().includes('invalid gemini api key')) {
         setServerConfigured(false);
         setShowApiKeyBox(true);
       }
-      toast.error(err?.response?.data?.message || 'Failed to scan image');
+      toast.error(errMsg || 'Failed to scan image');
     } finally {
       setScanning(false);
     }
@@ -662,16 +730,18 @@ export default function UdharScanner({
             ))}
           </div>
 
-          {!serverConfigured && (
-            <button
-              type="button"
-              onClick={() => setShowApiKeyBox(!showApiKeyBox)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              API Key
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowApiKeyBox(!showApiKeyBox)}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border ${
+              serverConfigured
+                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {serverConfigured ? 'API Key ✓' : 'Setup API Key'}
+          </button>
 
           {isModal && onClose && (
             <button
@@ -685,15 +755,21 @@ export default function UdharScanner({
         </div>
       </div>
 
-      {/* Optional Gemini Key Setup Banner */}
+      {/* Persistent Gemini Key Setup Banner */}
       {(!serverConfigured || showApiKeyBox) && (
         <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <KeyRound className="w-5 h-5 text-amber-400 mt-0.5 flex-shrink-0" />
               <div>
-                <p className="text-sm font-black text-amber-300">{t.apiKeyMissingTitle}</p>
-                <p className="text-xs text-amber-200/80 mt-0.5">{t.apiKeyMissingDesc}</p>
+                <p className="text-sm font-black text-amber-300">
+                  {serverConfigured ? 'Gemini API Key Connected ✓' : t.apiKeyMissingTitle}
+                </p>
+                <p className="text-xs text-amber-200/80 mt-0.5">
+                  {serverConfigured
+                    ? `Active key (${maskedKey || 'configured'}) from ${keySource === 'env' ? 'server env' : 'database'}. Paste a new key below only if you want to replace it.`
+                    : t.apiKeyMissingDesc}
+                </p>
               </div>
             </div>
             {serverConfigured && (
@@ -706,22 +782,42 @@ export default function UdharScanner({
               </button>
             )}
           </div>
-          <input
-            type="password"
-            dir="ltr"
-            className={inputCls}
-            placeholder="AIzaSy... (Optional session Gemini API key)"
-            value={customApiKey}
-            onChange={(e) => {
-              setCustomApiKey(e.target.value);
-              try {
-                if (e.target.value.trim()) localStorage.setItem('freshmart_gemini_key', e.target.value.trim());
-                else localStorage.removeItem('freshmart_gemini_key');
-              } catch {
-                // ignore
-              }
-            }}
-          />
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              dir="ltr"
+              className={`${inputCls} flex-1`}
+              placeholder={serverConfigured ? 'Paste new Gemini API key to replace...' : 'AQ... or AIzaSy... (Paste once & save)'}
+              value={customApiKey}
+              onChange={(e) => {
+                setCustomApiKey(e.target.value);
+                try {
+                  if (e.target.value.trim()) localStorage.setItem('freshmart_gemini_key', e.target.value.trim());
+                  else localStorage.removeItem('freshmart_gemini_key');
+                } catch {
+                  // ignore
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={savingKey || !customApiKey.trim()}
+              onClick={handleSaveApiKey}
+              className="px-4 py-2.5 rounded-xl bg-amber-400 text-black text-xs font-black uppercase tracking-wider hover:bg-amber-300 disabled:opacity-40 whitespace-nowrap"
+            >
+              {savingKey ? t.savingKeyBtn : t.saveKeyBtn}
+            </button>
+            {serverConfigured && keySource === 'database' && (
+              <button
+                type="button"
+                disabled={savingKey}
+                onClick={handleRemoveSavedKey}
+                className="px-3 py-2.5 rounded-xl bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-bold hover:bg-rose-500/30 disabled:opacity-40 whitespace-nowrap"
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
       )}
 

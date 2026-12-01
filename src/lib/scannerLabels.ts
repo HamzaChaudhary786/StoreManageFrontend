@@ -37,6 +37,8 @@ export const SCANNER_LABELS: Record<ScannerLang, {
   enterPriceLaterHint: string;
   apiKeyMissingTitle: string;
   apiKeyMissingDesc: string;
+  saveKeyBtn: string;
+  savingKeyBtn: string;
 }> = {
   en: {
     title: 'AI Udhar Book Scanner',
@@ -73,8 +75,10 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     missingPriceInfo: 'Items without a price are highlighted in amber and will also stay highlighted in Client Khata.',
     useCatalogPrice: 'Use Catalog',
     enterPriceLaterHint: 'Can be filled later in Khata',
-    apiKeyMissingTitle: 'Gemini API Key Required on Backend',
-    apiKeyMissingDesc: 'Add GEMINI_API_KEY in backend/.env (or paste a key below for this session) to scan handwritten pages.',
+    apiKeyMissingTitle: 'One-Time Gemini API Key Setup',
+    apiKeyMissingDesc: 'Paste & save your Gemini API key once below — it stays saved permanently on the backend for both Website and Mobile.',
+    saveKeyBtn: 'Save Permanently',
+    savingKeyBtn: 'Saving...',
   },
   roman: {
     title: 'AI Udhar Book Scanner',
@@ -111,8 +115,10 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     missingPriceInfo: 'Jin cheezon ki qeemat nahi likhi woh peele rang mein highlight hain aur Client Khata mein bhi highlight rahengi.',
     useCatalogPrice: 'Catalog Rate Lagayen',
     enterPriceLaterHint: 'Khata mein baad mein price daal sakte hain',
-    apiKeyMissingTitle: 'Backend par Gemini API Key Zaroori Hai',
-    apiKeyMissingDesc: 'backend/.env mein GEMINI_API_KEY lagayein (ya neeche temporary key daal kar abhi test karein).',
+    apiKeyMissingTitle: 'Gemini API Key Ek Bar Save Karein',
+    apiKeyMissingDesc: 'Neeche Gemini API Key ek bar paste kar ke Save dabayein — yeh hamesha ke liye server par save ho jayegi, Website aur Mobile dono pe bar bar nahi lagani paregi.',
+    saveKeyBtn: 'Ek Bar Save Karein',
+    savingKeyBtn: 'Save ho raha hai...',
   },
   urdu: {
     title: 'AI ادھار بک سکینر',
@@ -149,7 +155,9 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     missingPriceInfo: 'جن چیزوں کی قیمت درج نہیں وہ پیلے رنگ میں نمایاں ہیں اور کھاتہ میں بھی نمایاں رہیں گی۔',
     useCatalogPrice: 'کیٹلاگ ریٹ لگائیں',
     enterPriceLaterHint: 'کھاتہ میں بعد میں قیمت لکھ سکتے ہیں',
-    apiKeyMissingTitle: 'Gemini API Key درکار ہے',
-    apiKeyMissingDesc: 'ہاتھ کی تحریر پڑھنے کے لیے backend/.env میں GEMINI_API_KEY شامل کریں یا نیچے درج کریں۔',
+    apiKeyMissingTitle: 'Gemini API Key ایک بار محفوظ کریں',
+    apiKeyMissingDesc: 'نیچے Gemini API Key ایک بار پیسٹ کر کے محفوظ کریں — یہ ویب سائٹ اور موبائل دونوں پر ہمیشہ کے لیے محفوظ ہو جائے گی۔',
+    saveKeyBtn: 'ہمیشہ کے لیے محفوظ کریں',
+    savingKeyBtn: 'محفوظ ہو رہا ہے...',
   },
 };
