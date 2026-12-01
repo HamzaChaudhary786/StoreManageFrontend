@@ -26,7 +26,8 @@ import {
   ScanLine,
   AlertTriangle,
   User,
-  Check
+  Check,
+  Image as ImageIcon
 } from 'lucide-react';
 
 interface Customer {
@@ -85,9 +86,12 @@ export default function CustomersPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showScannerModal, setShowScannerModal] = useState<{show: boolean, customerId?: string}>({show: false});
   const [customerFilter, setCustomerFilter] = useState<'all' | 'debtors' | 'missing_price'>('all');
-  const [historyFilter, setHistoryFilter] = useState<'all' | 'missing_price'>('all');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'missing_price' | 'photos'>('all');
   const [inlinePrices, setInlinePrices] = useState<Record<string, string>>({});
   const [savingPriceId, setSavingPriceId] = useState<string | null>(null);
+  const [khataPhotos, setKhataPhotos] = useState<any[]>([]);
+  const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [zoomPhoto, setZoomPhoto] = useState<any | null>(null);
 
   const [customerForm, setCustomerForm] = useState({ name: '', phone: '', address: '' });
   const [udharForm, setUdharForm] = useState({ 
@@ -165,12 +169,32 @@ export default function CustomersPage() {
 
   const loadCustomerHistory = async (customer: any) => {
     try {
-      const res = await api.get(`/customers/${customer.id}`);
-      setCustomerHistory(res.data);
       setHistoryFilter('all');
+      setKhataPhotos([]);
+      setLoadingPhotos(true);
+      const [res, photosRes] = await Promise.all([
+        api.get(`/customers/${customer.id}`),
+        api.get(`/customers/${customer.id}/khata-photos`).catch(() => ({ data: [] })),
+      ]);
+      setCustomerHistory(res.data);
+      setKhataPhotos(Array.isArray(photosRes.data) ? photosRes.data : []);
       setShowHistoryModal({ show: true, customer });
     } catch { 
       toast.error("Failed to load payment history"); 
+    } finally {
+      setLoadingPhotos(false);
+    }
+  };
+
+  const handleDeleteKhataPhoto = async (photoId: string) => {
+    if (!confirm('Delete this saved Khata photo? (Transactions will remain intact.)')) return;
+    try {
+      await api.delete(`/customers/khata-photos/${photoId}`);
+      setKhataPhotos((prev) => prev.filter((p) => p.id !== photoId));
+      if (zoomPhoto?.id === photoId) setZoomPhoto(null);
+      toast.success('Photo deleted');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to delete photo');
     }
   };
 
@@ -928,7 +952,7 @@ export default function CustomersPage() {
 
             {/* Filter Bar inside Khata */}
             <div className="px-6 py-3 bg-muted/20 border-b border-border/40 flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex gap-2">
+              <div className="flex gap-2 flex-wrap">
                 <button
                   type="button"
                   onClick={() => setHistoryFilter('all')}
@@ -948,6 +972,16 @@ export default function CustomersPage() {
                   <AlertTriangle className="w-3 h-3" />
                   Missing Prices ({customerHistory.udharTransactions?.filter((tx: any) => tx.hasMissingPrice).length || 0})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter('photos')}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all flex items-center gap-1 ${
+                    historyFilter === 'photos' ? 'bg-sky-500 text-white' : 'bg-sky-500/10 text-sky-300 border border-sky-400/30'
+                  }`}
+                >
+                  <ImageIcon className="w-3 h-3" />
+                  Khata Photos ({khataPhotos.length})
+                </button>
               </div>
               <span className="text-xs font-black text-rose-400">
                 Balance: Rs. {(customerHistory.currentBalance || 0).toFixed(0)}
@@ -955,6 +989,60 @@ export default function CustomersPage() {
             </div>
 
             <div className="max-h-[60vh] overflow-y-auto divide-y divide-border/30">
+              {historyFilter === 'photos' ? (
+                <div className="p-4">
+                  <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-4">
+                    Saved Khata Book Photos ({khataPhotos.length})
+                  </p>
+                  {loadingPhotos ? (
+                    <div className="h-32 shimmer rounded-2xl" />
+                  ) : khataPhotos.length === 0 ? (
+                    <div className="text-center py-10 text-muted-foreground text-xs">
+                      <ImageIcon className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                      No scanned Khata photos saved for this customer yet.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {khataPhotos.map((photo: any) => (
+                        <div key={photo.id} className="bg-background border border-border/50 rounded-2xl overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setZoomPhoto(photo)}
+                            className="w-full block relative group"
+                          >
+                            <img
+                              src={photo.imageData}
+                              alt={photo.pageLabel || 'Khata Photo'}
+                              className="w-full h-44 object-cover group-hover:scale-[1.02] transition-transform"
+                            />
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-lg bg-black/75 text-[10px] font-bold text-white">
+                              Click to Zoom
+                            </span>
+                          </button>
+                          <div className="p-3 flex items-center justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-black">{photo.pageLabel || 'Khata Page'}</p>
+                              <p className="text-[10px] text-muted-foreground">
+                                {new Date(photo.createdAt).toLocaleDateString('en-PK', { year: 'numeric', month: 'short', day: 'numeric' })}
+                                {' · '}{photo._count?.transactions || 0} entries
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteKhataPhoto(photo.id)}
+                              className="p-2 rounded-xl hover:bg-rose-500/15 text-muted-foreground hover:text-rose-400"
+                              title="Delete photo"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+              <>
               {/* Transactions Section */}
               <div className="bg-muted/5 p-4">
                 <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-4">Udhar Transactions (Date First)</p>
@@ -992,6 +1080,20 @@ export default function CustomersPage() {
                             <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-lg bg-purple-500/15 text-purple-300">
                               Scanned
                             </span>
+                          )}
+                          {tx.photoId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const found = khataPhotos.find((p) => p.id === tx.photoId);
+                                if (found) setZoomPhoto(found);
+                                else setHistoryFilter('photos');
+                              }}
+                              className="text-[9px] font-black uppercase px-2 py-0.5 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-400/30 hover:bg-sky-500/25 flex items-center gap-1"
+                            >
+                              <ImageIcon className="w-2.5 h-2.5" />
+                              View Photo
+                            </button>
                           )}
                           {tx.hasMissingPrice && (
                             <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-lg bg-amber-400 text-black flex items-center gap-1">
@@ -1138,6 +1240,8 @@ export default function CustomersPage() {
                   </div>
                 ))}
               </div>
+              </>
+              )}
             </div>
             <div className="p-4 border-t border-border/50 bg-muted/10">
               <p className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Total Paid</p>
@@ -1199,6 +1303,42 @@ export default function CustomersPage() {
                 fetchData();
               }}
             />
+          </div>
+        </div>
+      )}
+
+      {/* Khata Photo Lightbox */}
+      {zoomPhoto && (
+        <div
+          className="fixed inset-0 z-[125] bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setZoomPhoto(null)}
+        >
+          <div
+            className="bg-card border border-border/50 rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-border/40 flex items-center justify-between">
+              <div>
+                <h3 className="font-black text-sm">{zoomPhoto.pageLabel || 'Saved Khata Photo'}</h3>
+                <p className="text-[11px] text-muted-foreground">
+                  {new Date(zoomPhoto.createdAt).toLocaleString('en-PK')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomPhoto(null)}
+                className="p-2 rounded-xl hover:bg-muted text-muted-foreground"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 bg-black flex items-center justify-center">
+              <img
+                src={zoomPhoto.imageData}
+                alt={zoomPhoto.pageLabel || 'Khata Page'}
+                className="max-w-full max-h-[75vh] object-contain rounded-xl"
+              />
+            </div>
           </div>
         </div>
       )}

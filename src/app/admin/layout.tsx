@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useAuthStore } from '@/store/authStore';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
+import { api } from '@/lib/api';
 import { 
   LayoutDashboard, 
   ShoppingBasket, 
@@ -31,11 +32,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   const fetchNotifications = async () => {
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/admin/notifications`, {
-        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
-      });
-      const data = await res.json();
-      setNotifications(Array.isArray(data) ? data : []);
+      const res = await api.get('/admin/notifications');
+      setNotifications(Array.isArray(res.data) ? res.data : []);
     } catch (e) {
       console.error('Failed to fetch notifications', e);
     }
@@ -50,10 +48,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
   const markRead = async (id: string) => {
     try {
-      await fetch(`${process.env.NEXT_PUBLIC_API_URL}/admin/notifications/${id}/read`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
-      });
+      await api.post(`/admin/notifications/${id}/read`);
       fetchNotifications();
     } catch (e) {
       console.error(e);

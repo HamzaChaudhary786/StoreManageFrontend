@@ -129,7 +129,7 @@ async function compressFileToJpeg(file: Blob, fileName: string): Promise<Capture
     el.src = dataUrl;
   });
 
-  const maxDim = 1800;
+  const maxDim = 1400;
   let { width, height } = img;
   if (width > maxDim || height > maxDim) {
     if (width > height) {
@@ -148,7 +148,7 @@ async function compressFileToJpeg(file: Blob, fileName: string): Promise<Capture
   if (!ctx) throw new Error('Canvas not supported');
   ctx.drawImage(img, 0, 0, width, height);
 
-  const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+  const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.78);
   const base64 = compressedDataUrl.replace(/^data:image\/jpeg;base64,/, '');
 
   return {
@@ -213,6 +213,7 @@ export default function UdharScanner({
   const [committing, setCommitting] = useState(false);
   const [entries, setEntries] = useState<ScanEntry[]>([]);
   const [summaryLines, setSummaryLines] = useState<SummaryLine[]>([]);
+  const [imageAnalyses, setImageAnalyses] = useState<any[]>([]);
   const [detectedLanguages, setDetectedLanguages] = useState<string[]>([]);
   const [hasScanned, setHasScanned] = useState(false);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'missing' | 'new_cust' | 'warnings'>('all');
@@ -238,6 +239,13 @@ export default function UdharScanner({
   }, [initialCustomerId]);
 
   useEffect(() => {
+    try {
+      const savedKey = localStorage.getItem('freshmart_gemini_key');
+      if (savedKey) setCustomApiKey(savedKey);
+    } catch {
+      // ignore
+    }
+
     const init = async () => {
       try {
         const statusRes = await api.get('/customers/scanner/status');
@@ -403,13 +411,21 @@ export default function UdharScanner({
 
       setEntries(res.data.entries || []);
       setSummaryLines(res.data.summaryLines || []);
+      setImageAnalyses(res.data.imageAnalyses || []);
       setDetectedLanguages(res.data.detectedLanguages || []);
       setHasScanned(true);
       setReviewFilter('all');
 
+      const dupPhotos = (res.data.imageAnalyses || []).filter(
+        (a: any) => a.isExactDuplicatePhoto || a.isContentDuplicatePhoto || a.isDuplicateInBatch
+      );
       const count = res.data.entries?.length || 0;
-      if (count === 0) {
+      if (dupPhotos.length > 0 && count === 0) {
+        toast('Duplicate photo detected — already saved in Khata!', { icon: '⚠️' });
+      } else if (count === 0) {
         toast('No Udhar entries found on the page. You can add one manually below.', { icon: 'ℹ️' });
+      } else if (dupPhotos.length > 0) {
+        toast(`Extracted ${count} entries (duplicate photo/entries flagged & skipped automatically)`, { icon: '⚠️' });
       } else {
         toast.success(`Extracted ${count} entries!`);
       }
@@ -557,10 +573,15 @@ export default function UdharScanner({
       const res = await api.post('/customers/scanner/commit', {
         entries: selected,
         deductStock,
+        scannedImages: images.map((img, idx) => ({
+          imageIndex: idx,
+          base64: img.base64,
+          mimeType: img.mimeType,
+        })),
       });
       setCommitResult(res.data);
       toast.success(
-        `Saved ${res.data.createdTransactions} Udhar entries & ${res.data.createdPayments} payments!`
+        `Saved ${res.data.createdTransactions} Udhar entries, ${res.data.createdPayments} payments & ${res.data.savedPhotosCount || 0} Khata photo(s)!`
       );
       if (onSaved) onSaved(res.data);
     } catch (err: any) {
@@ -691,7 +712,15 @@ export default function UdharScanner({
             className={inputCls}
             placeholder="AIzaSy... (Optional session Gemini API key)"
             value={customApiKey}
-            onChange={(e) => setCustomApiKey(e.target.value)}
+            onChange={(e) => {
+              setCustomApiKey(e.target.value);
+              try {
+                if (e.target.value.trim()) localStorage.setItem('freshmart_gemini_key', e.target.value.trim());
+                else localStorage.removeItem('freshmart_gemini_key');
+              } catch {
+                // ignore
+              }
+            }}
           />
         </div>
       )}
@@ -706,7 +735,18 @@ export default function UdharScanner({
               <p className="text-xs text-emerald-200/80 mt-1">
                 Added <strong>{commitResult.createdTransactions}</strong> Udhar entries,{' '}
                 <strong>{commitResult.createdPayments}</strong> payments,{' '}
-                <strong>{commitResult.createdCustomersCount}</strong> new customers.
+                <strong>{commitResult.createdCustomersCount}</strong> new customers,{' '}
+                <strong>{commitResult.savedPhotosCount || 0}</strong> Khata photo(s) saved.
+                {(commitResult.reusedExistingPhotosCount || 0) > 0 && (
+                  <span className="ml-1 text-sky-300 font-bold">
+                    ({commitResult.reusedExistingPhotosCount} duplicate photo skipped)
+                  </span>
+                )}
+                {(commitResult.skippedDuplicateEntriesCount || 0) > 0 && (
+                  <span className="ml-1 text-sky-300 font-bold">
+                    ({commitResult.skippedDuplicateEntriesCount} duplicate entries skipped)
+                  </span>
+                )}
                 {commitResult.missingPriceItemsCount > 0 && (
                   <span className="ml-1 text-amber-300 font-bold">
                     ({commitResult.missingPriceItemsCount} missing-price items are highlighted in Khata!)
@@ -722,6 +762,7 @@ export default function UdharScanner({
                 setImages([]);
                 setEntries([]);
                 setSummaryLines([]);
+                setImageAnalyses([]);
                 setHasScanned(false);
                 setCommitResult(null);
               }}
@@ -959,6 +1000,23 @@ export default function UdharScanner({
       {/* Review Workspace */}
       {hasScanned && (
         <div className="space-y-4">
+          {/* Duplicate Photo Alert Banner */}
+          {imageAnalyses.some((a) => a.isExactDuplicatePhoto || a.isContentDuplicatePhoto || a.isDuplicateInBatch) && (
+            <div className="bg-amber-500/15 border border-amber-400/50 rounded-3xl p-4 space-y-1.5">
+              <p className="text-xs font-black text-amber-300 flex items-center gap-1.5">
+                <FileWarning className="w-4 h-4" />
+                Intelligent Duplicate Photo Protection Active
+              </p>
+              {imageAnalyses
+                .filter((a) => a.isExactDuplicatePhoto || a.isContentDuplicatePhoto || a.isDuplicateInBatch)
+                .map((a) => (
+                  <p key={a.imageIndex} className="text-xs text-amber-100/90">
+                    • <strong>Page {a.imageIndex + 1}:</strong> {a.duplicateReason}
+                  </p>
+                ))}
+            </div>
+          )}
+
           {/* Stats & Filter Header */}
           <div className="bg-card border border-border/50 rounded-3xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
