@@ -132,10 +132,11 @@ export default function CustomersPage() {
     setLoading(true);
     try {
       const [custRes, prodRes] = await Promise.all([api.get('/customers'), api.get('/products')]);
-      setCustomers(custRes.data);
-      setProducts(prodRes.data);
-    } catch (err) {
-      console.error("Failed to fetch data");
+      setCustomers(Array.isArray(custRes.data) ? custRes.data : []);
+      setProducts(Array.isArray(prodRes.data) ? prodRes.data : []);
+    } catch (err: any) {
+      console.error("Failed to fetch data", err);
+      toast.error(err?.response?.data?.message || "Failed to load customers");
     } finally {
       setLoading(false);
     }
