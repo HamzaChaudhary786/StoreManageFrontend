@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { toast } from 'react-hot-toast';
 import { api } from '@/lib/api';
+import { compressFileToJpeg } from '@/lib/imageUtils';
 import UdharScanner from '@/components/UdharScanner';
 import { 
   Plus, 
@@ -27,7 +28,9 @@ import {
   AlertTriangle,
   User,
   Check,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Upload,
+  Loader2
 } from 'lucide-react';
 
 interface Customer {
@@ -195,6 +198,42 @@ export default function CustomersPage() {
       toast.success('Photo deleted');
     } catch (err: any) {
       toast.error(err?.response?.data?.message || 'Failed to delete photo');
+    }
+  };
+
+  const photoUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+
+  const handleDirectKhataPhotoUpload = async (fileList: FileList | null) => {
+    const custId = showHistoryModal.customer?.id;
+    if (!custId || !fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/')).slice(0, 5);
+    if (files.length === 0) {
+      toast.error('Please select image files only.');
+      return;
+    }
+    setUploadingPhoto(true);
+    try {
+      const processed = await Promise.all(files.map((f, i) => compressFileToJpeg(f, f.name || `page-${i + 1}.jpg`)));
+      const res = await api.post(`/customers/${custId}/khata-photos`, {
+        images: processed.map((p, idx) => ({
+          base64: p.base64,
+          mimeType: p.mimeType,
+          pageLabel: `Khata Page ${khataPhotos.length + idx + 1}`,
+        })),
+      });
+      const photosRes = await api.get(`/customers/${custId}/khata-photos`);
+      setKhataPhotos(Array.isArray(photosRes.data) ? photosRes.data : []);
+      if (Number(res.data?.savedPhotosCount || 0) > 0) {
+        toast.success(res.data.message || 'Khata photo(s) saved!');
+      } else {
+        toast('Photo already saved in Khata (duplicate skipped).', { icon: '⚠️' });
+      }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to upload photo');
+    } finally {
+      setUploadingPhoto(false);
+      if (photoUploadInputRef.current) photoUploadInputRef.current.value = '';
     }
   };
 
@@ -991,9 +1030,30 @@ export default function CustomersPage() {
             <div className="max-h-[60vh] overflow-y-auto divide-y divide-border/30">
               {historyFilter === 'photos' ? (
                 <div className="p-4">
-                  <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-4">
-                    Saved Khata Book Photos ({khataPhotos.length})
-                  </p>
+                  <div className="flex items-center justify-between gap-2 mb-4 flex-wrap">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                      Saved Khata Book Photos ({khataPhotos.length})
+                    </p>
+                    <div>
+                      <input
+                        ref={photoUploadInputRef}
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => handleDirectKhataPhotoUpload(e.target.files)}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingPhoto}
+                        onClick={() => photoUploadInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-300 text-[11px] font-black flex items-center gap-1.5 disabled:opacity-40"
+                      >
+                        {uploadingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                        {uploadingPhoto ? 'Saving...' : 'Upload Page Photo(s)'}
+                      </button>
+                    </div>
+                  </div>
                   {loadingPhotos ? (
                     <div className="h-32 shimmer rounded-2xl" />
                   ) : khataPhotos.length === 0 ? (
