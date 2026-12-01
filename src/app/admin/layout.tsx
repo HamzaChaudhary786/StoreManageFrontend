@@ -17,7 +17,8 @@ import {
   Bell,
   ShoppingCart,
   ChevronRight,
-  Wallet
+  Wallet,
+  ScanLine
 } from 'lucide-react';
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
@@ -73,6 +74,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     { href: '/admin/categories', label: 'Categories', icon: Layers },
     { href: '/admin/stock', label: 'Stock Logs', icon: Package },
     { href: '/admin/customers', label: 'Udhar Customers', icon: Users },
+    { href: '/admin/scanner', label: 'Khata Scanner', icon: ScanLine },
     { href: '/admin/reports', label: 'Reports', icon: BarChart3 },
   ];
 

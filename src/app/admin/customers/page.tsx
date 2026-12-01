@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import { toast } from 'react-hot-toast';
 import { api } from '@/lib/api';
+import UdharScanner from '@/components/UdharScanner';
 import { 
   Plus, 
   Search, 
@@ -21,7 +22,11 @@ import {
   CheckCircle2,
   Package,
   Trash2,
-  Edit2
+  Edit2,
+  ScanLine,
+  AlertTriangle,
+  User,
+  Check
 } from 'lucide-react';
 
 interface Customer {
@@ -30,6 +35,7 @@ interface Customer {
   phone: string;
   address?: string;
   currentBalance: number;
+  missingPriceCount?: number;
   updatedAt: string;
   createdAt: string;
 }
@@ -77,11 +83,18 @@ export default function CustomersPage() {
   const [showDeleteModal, setShowDeleteModal] = useState<{show: boolean, customer?: Customer}>({show: false});
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [showScannerModal, setShowScannerModal] = useState<{show: boolean, customerId?: string}>({show: false});
+  const [customerFilter, setCustomerFilter] = useState<'all' | 'debtors' | 'missing_price'>('all');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'missing_price'>('all');
+  const [inlinePrices, setInlinePrices] = useState<Record<string, string>>({});
+  const [savingPriceId, setSavingPriceId] = useState<string | null>(null);
 
   const [customerForm, setCustomerForm] = useState({ name: '', phone: '', address: '' });
   const [udharForm, setUdharForm] = useState({ 
     items: [{ productId: '', name: '', quantity: 1, rawQty: '1', priceAtTime: 0, unit: 'pcs', mode: 'qty' }] as UdharItem[],
     description: '',
+    takenBy: '',
+    transactionDate: new Date().toISOString().slice(0, 10),
     paidAmount: 0
   });
 
@@ -153,9 +166,41 @@ export default function CustomersPage() {
     try {
       const res = await api.get(`/customers/${customer.id}`);
       setCustomerHistory(res.data);
+      setHistoryFilter('all');
       setShowHistoryModal({ show: true, customer });
     } catch { 
       toast.error("Failed to load payment history"); 
+    }
+  };
+
+  const handleSaveMissingPrice = async (item: any, overrideAmount?: number) => {
+    const raw = overrideAmount !== undefined ? String(overrideAmount) : (inlinePrices[item.id] || '');
+    const parsed = parseFloat(raw);
+    if (Number.isNaN(parsed) || parsed <= 0) {
+      toast.error('Please enter a valid price');
+      return;
+    }
+
+    setSavingPriceId(item.id);
+    try {
+      await api.patch(`/customers/transaction-item/${item.id}/price`, {
+        totalPrice: parsed,
+      });
+      toast.success(`Price Rs. ${parsed} saved & balance updated!`);
+      setInlinePrices((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      if (showHistoryModal.customer?.id) {
+        const res = await api.get(`/customers/${showHistoryModal.customer.id}`);
+        setCustomerHistory(res.data);
+      }
+      fetchData();
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || 'Failed to update price');
+    } finally {
+      setSavingPriceId(null);
     }
   };
 
@@ -165,6 +210,8 @@ export default function CustomersPage() {
       customerId: showUdharModal.customer?.id,
       items: udharForm.items.filter(i => i.productId),
       description: udharForm.description,
+      takenBy: udharForm.takenBy || undefined,
+      transactionDate: udharForm.transactionDate || undefined,
       paidAmount: udharForm.paidAmount
     });
     
@@ -173,7 +220,13 @@ export default function CustomersPage() {
       success: () => {
         setShowUdharModal({show: false}); 
         fetchData();
-        setUdharForm({ items: [{ productId: '', name: '', quantity: 1, rawQty: '1', priceAtTime: 0, unit: 'pcs', mode: 'qty' }], description: '', paidAmount: 0 });
+        setUdharForm({
+          items: [{ productId: '', name: '', quantity: 1, rawQty: '1', priceAtTime: 0, unit: 'pcs', mode: 'qty' }],
+          description: '',
+          takenBy: '',
+          transactionDate: new Date().toISOString().slice(0, 10),
+          paidAmount: 0
+        });
         return "Udhar entry added successfully";
       },
       error: (err) => err.response?.data?.message || "Failed to add udhar entry"
@@ -256,6 +309,8 @@ export default function CustomersPage() {
 
   const filteredCustomers = customers
     .filter(c => {
+      if (customerFilter === 'debtors' && (c.currentBalance || 0) <= 0) return false;
+      if (customerFilter === 'missing_price' && (c.missingPriceCount || 0) <= 0) return false;
       if (!search) return true;
       const searchLower = search.toLowerCase();
       const nameLower = (c.name || '').toLowerCase();
@@ -284,6 +339,7 @@ export default function CustomersPage() {
     });
 
   const totalOutstanding = customers.reduce((acc, c) => acc + (c.currentBalance || 0), 0);
+  const totalMissingPriceItems = customers.reduce((acc, c) => acc + (c.missingPriceCount || 0), 0);
 
   const inputCls = "w-full bg-background border border-border/50 rounded-2xl px-4 py-3 outline-none focus:ring-2 focus:ring-primary text-sm font-medium transition-all";
   const labelCls = "text-[10px] font-black uppercase tracking-widest text-muted-foreground";
@@ -294,19 +350,28 @@ export default function CustomersPage() {
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div>
           <h2 className="text-2xl font-black tracking-tight">Udhar Management</h2>
-          <p className="text-sm text-muted-foreground mt-0.5">Track customer credit, transactions, and reminders.</p>
+          <p className="text-sm text-muted-foreground mt-0.5">Track customer credit, transactions, and scanned Udhar books.</p>
         </div>
-        <button 
-          onClick={() => setShowCustomerModal(true)}
-          className="flex items-center gap-2 px-5 py-3 rounded-2xl font-bold text-sm text-white gradient-primary glow-primary hover:opacity-90 transition-all"
-        >
-          <UserPlus className="w-4 h-4" />
-          Add Customer
-        </button>
+        <div className="flex flex-wrap gap-3">
+          <button 
+            onClick={() => setShowScannerModal({ show: true })}
+            className="flex items-center gap-2 px-5 py-3 rounded-2xl font-bold text-sm text-white gradient-amber hover:opacity-90 transition-all shadow-lg"
+          >
+            <ScanLine className="w-4 h-4" />
+            Scan Udhar Book
+          </button>
+          <button 
+            onClick={() => setShowCustomerModal(true)}
+            className="flex items-center gap-2 px-5 py-3 rounded-2xl font-bold text-sm text-white gradient-primary glow-primary hover:opacity-90 transition-all"
+          >
+            <UserPlus className="w-4 h-4" />
+            Add Customer
+          </button>
+        </div>
       </div>
 
       {/* Stats */}
-      <div className="grid grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-card border border-border/50 rounded-2xl p-5">
           <Users className="w-5 h-5 text-primary mb-2" />
           <p className="text-2xl font-black">{customers.length}</p>
@@ -322,16 +387,53 @@ export default function CustomersPage() {
           <p className="text-2xl font-black text-amber-400">{customers.filter(c => c.currentBalance > 0).length}</p>
           <p className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Active Debtors</p>
         </div>
+        <button
+          type="button"
+          onClick={() => setCustomerFilter(customerFilter === 'missing_price' ? 'all' : 'missing_price')}
+          className={`text-left border rounded-2xl p-5 transition-all ${
+            totalMissingPriceItems > 0
+              ? 'bg-amber-500/10 border-amber-400/50 hover:bg-amber-500/15'
+              : 'bg-card border-border/50'
+          }`}
+        >
+          <AlertTriangle className="w-5 h-5 text-amber-400 mb-2" />
+          <p className="text-2xl font-black text-amber-300">{totalMissingPriceItems}</p>
+          <p className="text-[10px] font-bold uppercase tracking-widest text-amber-300/80">Missing Prices (Click Filter)</p>
+        </button>
       </div>
 
-      {/* Search */}
-      <div className="relative">
-        <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-        <input 
-          type="text" placeholder="Search by name or phone..."
-          className="w-full bg-card border border-border/50 rounded-2xl pl-11 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-primary text-sm font-medium transition-all"
-          value={search} onChange={(e) => setSearch(e.target.value)}
-        />
+      {/* Search & Filter Pills */}
+      <div className="flex flex-col sm:flex-row gap-3">
+        <div className="relative flex-1">
+          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+          <input 
+            type="text" placeholder="Search by name or phone..."
+            className="w-full bg-card border border-border/50 rounded-2xl pl-11 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-primary text-sm font-medium transition-all"
+            value={search} onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="flex gap-2 bg-card border border-border/50 rounded-2xl p-1.5">
+          {[
+            { id: 'all', label: `All (${customers.length})` },
+            { id: 'debtors', label: `Debtors (${customers.filter(c => c.currentBalance > 0).length})` },
+            { id: 'missing_price', label: `⚠ Missing Price (${customers.filter(c => (c.missingPriceCount || 0) > 0).length})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setCustomerFilter(tab.id as any)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all ${
+                customerFilter === tab.id
+                  ? tab.id === 'missing_price'
+                    ? 'bg-amber-500 text-black'
+                    : 'bg-primary text-white'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Customer Cards */}
@@ -349,7 +451,15 @@ export default function CustomersPage() {
                   {customer.name.charAt(0)}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <h3 className="font-black text-base tracking-tight">{customer.name}</h3>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-black text-base tracking-tight">{customer.name}</h3>
+                    {(customer.missingPriceCount || 0) > 0 && (
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-400/40 flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        {customer.missingPriceCount} Price Missing
+                      </span>
+                    )}
+                  </div>
                   <div className="flex flex-wrap gap-3 mt-1">
                     <span className="text-xs text-muted-foreground flex items-center gap-1 font-medium">
                       <Phone className="w-3 h-3" />{customer.phone}
@@ -423,9 +533,16 @@ export default function CustomersPage() {
                 <button 
                   onClick={() => loadCustomerHistory(customer)}
                   className="p-3 bg-primary/10 rounded-2xl hover:bg-primary/20 transition-all text-primary"
-                  title="Payment History"
+                  title="Khata & Payment History"
                 >
                   <MessageCircle className="w-4 h-4" />
+                </button>
+                <button 
+                  onClick={() => setShowScannerModal({ show: true, customerId: customer.id })}
+                  className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-2xl hover:bg-amber-500/20 transition-all text-amber-400"
+                  title={`Scan Udhar Book for ${customer.name}`}
+                >
+                  <ScanLine className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -734,6 +851,28 @@ export default function CustomersPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-4 mt-4">
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Date</label>
+                  <input
+                    type="date"
+                    className={inputCls}
+                    value={udharForm.transactionDate}
+                    onChange={e => setUdharForm({...udharForm, transactionDate: e.target.value})}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Taken By (Kis ne liya)</label>
+                  <input
+                    type="text"
+                    className={inputCls}
+                    placeholder="e.g. Beta Ali, Khud..."
+                    value={udharForm.takenBy}
+                    onChange={e => setUdharForm({...udharForm, takenBy: e.target.value})}
+                  />
+                </div>
+              </div>
+
               <div className="space-y-1.5 mt-4">
                 <label className={labelCls}>Note (Optional)</label>
                 <textarea className={inputCls} placeholder="Description..." rows={2}
@@ -756,46 +895,124 @@ export default function CustomersPage() {
           </div>
         </div>
       )}
-      {/* Payment History Modal */}
+      {/* Payment History / Khata Modal */}
       {showHistoryModal.show && customerHistory && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md">
-          <div className="bg-card border border-border/50 rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
-            <div className="p-6 border-b border-border/50 flex justify-between items-center">
+          <div className="bg-card border border-border/50 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+            <div className="p-6 border-b border-border/50 flex flex-wrap justify-between items-center gap-3">
               <div>
-                <h2 className="text-xl font-black tracking-tight">Payment History</h2>
-                <p className="text-xs text-muted-foreground mt-0.5">{showHistoryModal.customer?.name} — {customerHistory.paymentLogs?.length || 0} payments recorded</p>
+                <h2 className="text-xl font-black tracking-tight">{showHistoryModal.customer?.name} — Khata & History</h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {customerHistory.udharTransactions?.length || 0} entries · {customerHistory.paymentLogs?.length || 0} payments recorded
+                </p>
               </div>
-              <button onClick={() => setShowHistoryModal({show: false})} className="p-2 hover:bg-muted rounded-xl text-muted-foreground">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const custId = showHistoryModal.customer?.id;
+                    setShowHistoryModal({ show: false });
+                    setShowScannerModal({ show: true, customerId: custId });
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 text-amber-400 border border-amber-500/30 text-xs font-black hover:bg-amber-500/25 transition-all"
+                >
+                  <ScanLine className="w-3.5 h-3.5" />
+                  Scan Page
+                </button>
+                <button onClick={() => setShowHistoryModal({show: false})} className="p-2 hover:bg-muted rounded-xl text-muted-foreground">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
+
+            {/* Filter Bar inside Khata */}
+            <div className="px-6 py-3 bg-muted/20 border-b border-border/40 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter('all')}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all ${
+                    historyFilter === 'all' ? 'bg-primary text-white' : 'bg-background text-muted-foreground'
+                  }`}
+                >
+                  All Entries ({customerHistory.udharTransactions?.length || 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter('missing_price')}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all flex items-center gap-1 ${
+                    historyFilter === 'missing_price' ? 'bg-amber-500 text-black' : 'bg-amber-500/10 text-amber-300 border border-amber-400/30'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Missing Prices ({customerHistory.udharTransactions?.filter((tx: any) => tx.hasMissingPrice).length || 0})
+                </button>
+              </div>
+              <span className="text-xs font-black text-rose-400">
+                Balance: Rs. {(customerHistory.currentBalance || 0).toFixed(0)}
+              </span>
+            </div>
+
             <div className="max-h-[60vh] overflow-y-auto divide-y divide-border/30">
               {/* Transactions Section */}
               <div className="bg-muted/5 p-4">
-                <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-4">Udhar Transactions</p>
+                <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-4">Udhar Transactions (Date First)</p>
                 {customerHistory.udharTransactions?.length === 0 && (
                   <p className="text-center py-4 text-xs text-muted-foreground">No transactions found.</p>
                 )}
-                {customerHistory.udharTransactions?.map((tx: any) => (
-                  <div key={tx.id} className={`mb-4 last:mb-0 p-4 bg-background border rounded-2xl ${tx.isPaid ? 'border-emerald-500/20' : 'border-border/50'}`}>
-                    <div className="flex justify-between items-start mb-2">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-2 mb-1">
+                {customerHistory.udharTransactions
+                  ?.filter((tx: any) => historyFilter === 'all' || tx.hasMissingPrice)
+                  ?.map((tx: any) => (
+                  <div
+                    key={tx.id}
+                    className={`mb-4 last:mb-0 p-4 bg-background border rounded-2xl ${
+                      tx.hasMissingPrice
+                        ? 'border-amber-400/70 shadow-md shadow-amber-500/5'
+                        : tx.isPaid
+                        ? 'border-emerald-500/20'
+                        : 'border-border/50'
+                    }`}
+                  >
+                    <div className="flex justify-between items-start gap-3 mb-2">
+                      <div className="flex-1 space-y-1.5">
+                        {/* 1. DATE FIRST + Taken By + Source + Status */}
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[11px] font-black text-primary bg-primary/10 px-2.5 py-0.5 rounded-lg flex items-center gap-1">
+                            <Calendar className="w-3 h-3" />
+                            {new Date(tx.transactionDate || tx.createdAt).toLocaleDateString('en-PK', { year: 'numeric', month: 'short', day: 'numeric' })}
+                          </span>
+                          {tx.takenBy && (
+                            <span className="text-[10px] font-black text-sky-300 bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 rounded-lg flex items-center gap-1">
+                              <User className="w-3 h-3" />
+                              Taken by: {tx.takenBy}
+                            </span>
+                          )}
+                          {tx.source === 'SCANNER' && (
+                            <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-lg bg-purple-500/15 text-purple-300">
+                              Scanned
+                            </span>
+                          )}
+                          {tx.hasMissingPrice && (
+                            <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-lg bg-amber-400 text-black flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3" />
+                              Price Missing
+                            </span>
+                          )}
                           <span className={`text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-lg ${tx.isPaid ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}`}>
                             {tx.isPaid ? 'Paid' : 'Unpaid'}
                           </span>
-                          <p className="text-[10px] text-muted-foreground font-medium">
-                            {new Date(tx.createdAt).toLocaleDateString('en-PK', { year: 'numeric', month: 'short', day: 'numeric' })}
-                          </p>
                         </div>
+
                         <p className="font-bold text-sm text-foreground">
-                          {tx.items?.map((i: any) => i.product?.name).join(', ') || tx.description || 'Udhar Purchase'}
+                          {tx.items?.map((i: any) => i.product?.name || i.itemName || 'Manual Item').join(', ') || tx.description || 'Udhar Purchase'}
                         </p>
                       </div>
                       <div className="text-right flex flex-col items-end gap-1">
-                        <p className={`font-black text-sm ${tx.isPaid ? 'text-emerald-400' : 'text-rose-400'}`}>Rs. {tx.totalAmount.toFixed(0)}</p>
+                        <p className={`font-black text-sm ${tx.isPaid ? 'text-emerald-400' : tx.hasMissingPrice ? 'text-amber-300' : 'text-rose-400'}`}>
+                          Rs. {tx.totalAmount.toFixed(0)}{tx.hasMissingPrice ? '+' : ''}
+                        </p>
                         <div className="flex items-center gap-3">
-                          {!tx.isPaid && (
+                          {!tx.isPaid && !tx.hasMissingPrice && (
                             <button 
                               onClick={() => handlePaySpecificTransaction(tx)}
                               className="text-[10px] font-black uppercase tracking-widest text-emerald-400 hover:text-emerald-300 transition-colors"
@@ -813,16 +1030,84 @@ export default function CustomersPage() {
                       </div>
                     </div>
                     {tx.items?.length > 0 && (
-                      <div className="space-y-1.5 pt-3 border-t border-border/20 mt-3">
-                        {tx.items.map((i: any, idx: number) => (
-                          <div key={idx} className="text-[11px] text-muted-foreground flex justify-between items-center bg-muted/5 p-2 rounded-xl">
-                            <div className="flex items-center gap-2">
-                              <Package className="w-3 h-3 text-primary/50" />
-                              <span className="font-bold text-foreground/80">{i.product?.name}</span>
+                      <div className="space-y-2 pt-3 border-t border-border/20 mt-3">
+                        {tx.items.map((i: any, idx: number) => {
+                          const itemLabel = i.product?.name || i.itemName || 'Manual Item';
+                          const itemUnit = i.product?.unit || i.unit || 'pcs';
+                          const lineTotal = i.totalPrice ?? (i.quantity * i.priceAtTime);
+                          const catalogSuggested = i.product?.salePrice ? Number((i.quantity * i.product.salePrice).toFixed(0)) : null;
+
+                          return (
+                            <div
+                              key={i.id || idx}
+                              className={`text-[11px] p-2.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                i.isPriceMissing
+                                  ? 'bg-amber-500/20 border-2 border-amber-400 text-amber-100'
+                                  : 'bg-muted/5 text-muted-foreground'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <Package className={`w-3.5 h-3.5 ${i.isPriceMissing ? 'text-amber-300' : 'text-primary/50'}`} />
+                                <span className={`font-bold ${i.isPriceMissing ? 'text-white' : 'text-foreground/80'}`}>
+                                  {itemLabel}
+                                </span>
+                                <span className="text-[10px] opacity-75">
+                                  ({i.quantity} {itemUnit})
+                                </span>
+                                {i.takenBy && i.takenBy !== tx.takenBy && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">
+                                    👤 {i.takenBy}
+                                  </span>
+                                )}
+                              </div>
+
+                              {i.isPriceMissing ? (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[9px] font-black uppercase px-2 py-1 rounded-lg bg-amber-400 text-black">
+                                    Price Missing
+                                  </span>
+                                  {catalogSuggested !== null && catalogSuggested > 0 && (
+                                    <button
+                                      type="button"
+                                      disabled={savingPriceId === i.id}
+                                      onClick={() => handleSaveMissingPrice(i, catalogSuggested)}
+                                      className="text-[10px] font-black px-2 py-1 rounded-lg bg-background/80 text-amber-300 border border-amber-400/50 hover:bg-amber-400 hover:text-black transition-all"
+                                    >
+                                      Use Rs. {catalogSuggested}
+                                    </button>
+                                  )}
+                                  <input
+                                    type="number"
+                                    placeholder="Rs."
+                                    className="w-20 bg-background border border-amber-300 rounded-lg px-2 py-1 text-xs font-black text-white outline-none"
+                                    value={inlinePrices[i.id] ?? ''}
+                                    onChange={(e) => setInlinePrices({ ...inlinePrices, [i.id]: e.target.value })}
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingPriceId === i.id}
+                                    onClick={() => handleSaveMissingPrice(i)}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-500 text-white text-[10px] font-black flex items-center gap-1 hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    Save
+                                  </button>
+                                </div>
+                              ) : (
+                                <span>
+                                  {i.totalPrice === null && !i.isPriceMissing ? (
+                                    <span className="text-[10px] font-bold text-primary">Included in bill total</span>
+                                  ) : (
+                                    <>
+                                      {i.quantity} {itemUnit} × Rs. {Number(i.priceAtTime).toFixed(0)} ={' '}
+                                      <span className="font-bold text-foreground/80">Rs. {Number(lineTotal).toFixed(0)}</span>
+                                    </>
+                                  )}
+                                </span>
+                              )}
                             </div>
-                            <span>{i.quantity} {i.product?.unit || 'pcs'} × Rs. {i.priceAtTime} = <span className="font-bold text-foreground/70">Rs. {(i.quantity * i.priceAtTime).toFixed(0)}</span></span>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                     {tx.description && <p className="text-[11px] text-muted-foreground italic mt-2 border-t border-border/20 pt-2">Note: {tx.description}</p>}
@@ -895,6 +1180,24 @@ export default function CustomersPage() {
                 Permanently Delete
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* AI Udhar Book Scanner Modal */}
+      {showScannerModal.show && (
+        <div className="fixed inset-0 z-[115] bg-black/80 backdrop-blur-md overflow-y-auto p-4 sm:p-6">
+          <div className="max-w-5xl mx-auto my-4">
+            <UdharScanner
+              isModal
+              customers={customers}
+              products={products}
+              initialCustomerId={showScannerModal.customerId || ''}
+              onClose={() => setShowScannerModal({ show: false })}
+              onSaved={() => {
+                fetchData();
+              }}
+            />
           </div>
         </div>
       )}
