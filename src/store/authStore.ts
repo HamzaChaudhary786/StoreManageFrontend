@@ -30,7 +30,11 @@ export const useAuthStore = create<AuthState>()(
     {
       name: 'auth-storage',
       onRehydrateStorage: () => (state) => {
-        state?.setHydrated();
+        if (state) {
+          state.setHydrated();
+        } else {
+          useAuthStore.setState({ hydrated: true });
+        }
       },
     }
   )

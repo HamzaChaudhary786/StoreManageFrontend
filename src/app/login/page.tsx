@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/authStore';
 import { api } from '@/lib/api';
@@ -22,7 +22,13 @@ export default function LoginPage() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const router = useRouter();
-  const { setAuth } = useAuthStore();
+  const { user, hydrated, setAuth } = useAuthStore();
+
+  useEffect(() => {
+    if (hydrated && user && user.role === 'ADMIN') {
+      router.replace('/admin');
+    }
+  }, [hydrated, user, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -30,6 +36,10 @@ export default function LoginPage() {
     setError('');
     try {
       const res = await api.post('/auth/login', { email, password });
+      if (res.data?.admin?.role !== 'ADMIN') {
+        setError('Access denied: Administrator privileges required.');
+        return;
+      }
       setAuth(res.data.admin, res.data.token);
       router.push('/admin');
     } catch (err: any) {
@@ -90,12 +100,14 @@ export default function LoginPage() {
 
           <form onSubmit={handleSubmit} className="space-y-5">
             <div className="space-y-2">
-              <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Admin Email</label>
+              <label htmlFor="admin-email" className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Admin Email</label>
               <div className="relative">
-                <Mail className="absolute left-4 top-1/2 -translate-y-1/2 w-4.5 h-4.5 text-muted-foreground" style={{width: '18px', height: '18px'}} />
+                <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-muted-foreground" style={{width: '18px', height: '18px'}} />
                 <input 
+                  id="admin-email"
                   type="email" 
                   required
+                  autoComplete="email"
                   className="w-full bg-card border border-border rounded-2xl pl-12 pr-4 py-4 outline-none focus:ring-2 focus:ring-primary focus:border-primary transition-all font-medium text-sm"
                   placeholder="admin@freshmart.com"
                   value={email}
@@ -105,18 +117,25 @@ export default function LoginPage() {
             </div>
 
             <div className="space-y-2">
-              <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Password</label>
+              <label htmlFor="admin-password" className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Password</label>
               <div className="relative">
                 <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-muted-foreground" style={{width: '18px', height: '18px'}} />
                 <input 
+                  id="admin-password"
                   type={showPassword ? 'text' : 'password'}
                   required
+                  autoComplete="current-password"
                   className="w-full bg-card border border-border rounded-2xl pl-12 pr-12 py-4 outline-none focus:ring-2 focus:ring-primary focus:border-primary transition-all font-medium text-sm"
                   placeholder="••••••••"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
-                <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors">
+                <button
+                  type="button"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-4 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                >
                   {showPassword ? <EyeOff style={{width: '18px', height: '18px'}} /> : <Eye style={{width: '18px', height: '18px'}} />}
                 </button>
               </div>

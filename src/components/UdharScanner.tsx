@@ -1,8 +1,10 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import { api } from '@/lib/api';
+import { QUERY_KEYS } from '@/lib/queryClient';
 import { compressFileToJpeg, CompressedJpegResult } from '@/lib/imageUtils';
 import { SCANNER_LABELS, ScannerLang } from '@/lib/scannerLabels';
 import {
@@ -144,6 +146,7 @@ export default function UdharScanner({
   onClose,
   isModal = false,
 }: UdharScannerProps) {
+  const queryClient = useQueryClient();
   const [lang, setLang] = useState<ScannerLang>('roman');
   const t = SCANNER_LABELS[lang];
 
@@ -168,6 +171,8 @@ export default function UdharScanner({
   const [entries, setEntries] = useState<ScanEntry[]>([]);
   const [summaryLines, setSummaryLines] = useState<SummaryLine[]>([]);
   const [imageAnalyses, setImageAnalyses] = useState<any[]>([]);
+  const [aiSnapshot, setAiSnapshot] = useState<any>(null);
+  const [previewRefImage, setPreviewRefImage] = useState<CapturedImage | null>(null);
   const [detectedLanguages, setDetectedLanguages] = useState<string[]>([]);
   const [hasScanned, setHasScanned] = useState(false);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'missing' | 'new_cust' | 'warnings'>('all');
@@ -406,6 +411,19 @@ export default function UdharScanner({
     setImages((prev) => prev.map((i) => (i.id === id ? rotated : i)));
   };
 
+  const handleRemoveImage = (imgId: string) => {
+    const removedIdx = images.findIndex((x) => x.id === imgId);
+    if (removedIdx === -1) return;
+    setImages((prev) => prev.filter((x) => x.id !== imgId));
+    setEntries((prev) =>
+      prev.map((entry) => {
+        if (entry.imageIndex === removedIdx) return { ...entry, imageIndex: 0 };
+        if (entry.imageIndex > removedIdx) return { ...entry, imageIndex: entry.imageIndex - 1 };
+        return entry;
+      })
+    );
+  };
+
   const savePhotosOnlyToCustomer = async (
     custId: string,
     note?: string
@@ -512,6 +530,7 @@ export default function UdharScanner({
       setSummaryLines(res.data.summaryLines || []);
       setImageAnalyses(res.data.imageAnalyses || []);
       setDetectedLanguages(res.data.detectedLanguages || []);
+      setAiSnapshot(res.data.aiSnapshot || null);
       setHasScanned(true);
       setReviewFilter('all');
 
@@ -720,20 +739,36 @@ export default function UdharScanner({
         toast.error('Please fill item name for all selected rows.');
         return;
       }
+      if (e.entryType === 'PAYMENT' && !(Number(e.paymentAmount) > 0)) {
+        toast.error(`Payment entry for ${e.customerName || 'customer'} needs an amount > 0.`);
+        return;
+      }
     }
 
     setCommitting(true);
     try {
-      const res = await api.post('/customers/scanner/commit', {
-        entries: selected,
-        deductStock,
-        scannedImages: images.map((img, idx) => ({
-          imageIndex: idx,
-          base64: img.base64,
-          mimeType: img.mimeType,
-        })),
-      });
+      const idemKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `scan_${Date.now()}`;
+      const res = await api.post(
+        '/customers/scanner/commit',
+        {
+          entries: selected,
+          deductStock,
+          aiSnapshot: aiSnapshot || undefined,
+          scannedImages: images.map((img, idx) => ({
+            imageIndex: idx,
+            base64: img.base64,
+            mimeType: img.mimeType,
+          })),
+        },
+        { headers: { 'X-Idempotency-Key': idemKey } }
+      );
       setCommitResult(res.data);
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.customers });
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.products });
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.stats });
       toast.success(
         `Saved ${res.data.createdTransactions} Udhar entries, ${res.data.createdPayments} payments & ${res.data.savedPhotosCount || 0} Khata photo(s)!`
       );
@@ -945,6 +980,8 @@ export default function UdharScanner({
                 setEntries([]);
                 setSummaryLines([]);
                 setImageAnalyses([]);
+                setAiSnapshot(null);
+                setScanFallbackNotice(null);
                 setHasScanned(false);
                 setCommitResult(null);
               }}
@@ -1079,7 +1116,7 @@ export default function UdharScanner({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setImages((prev) => prev.filter((x) => x.id !== img.id))}
+                      onClick={() => handleRemoveImage(img.id)}
                       title="Remove"
                       className="p-1.5 rounded-lg bg-black/70 text-rose-400 hover:bg-rose-500 hover:text-white transition-colors"
                     >
@@ -1260,15 +1297,51 @@ export default function UdharScanner({
                   {t.missingPriceInfo}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={addManualEntry}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-muted hover:bg-muted/80 text-xs font-black"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Missed Line
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {entries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allSelected = entries.every((e) => e.included);
+                      setEntries((prev) => prev.map((e) => ({ ...e, included: !allSelected })));
+                    }}
+                    className="px-3 py-2 rounded-xl bg-background border border-border/50 hover:bg-muted text-xs font-black"
+                  >
+                    {entries.every((e) => e.included) ? t.deselectAllBtn : t.selectAllBtn}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={addManualEntry}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-muted hover:bg-muted/80 text-xs font-black"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {t.addMissedLine}
+                </button>
+              </div>
             </div>
+
+            {images.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground shrink-0">
+                  Page Reference:
+                </span>
+                {images.map((img, i) => (
+                  <button
+                    key={img.id}
+                    type="button"
+                    onClick={() => setPreviewRefImage(img)}
+                    className="relative flex-shrink-0 w-16 h-12 rounded-xl overflow-hidden border border-border/60 hover:border-primary transition-all"
+                    title={`Open Page ${i + 1}`}
+                  >
+                    <img src={img.previewUrl} alt={img.name} className="w-full h-full object-cover" />
+                    <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[9px] font-black text-white text-center">
+                      P{i + 1}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Summary KPIs */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -1530,7 +1603,7 @@ export default function UdharScanner({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20">
                       <div className="space-y-1">
                         <label className="text-[10px] font-black uppercase text-emerald-300 flex items-center gap-1">
-                          <Banknote className="w-3 h-3" /> Payment Received (Rs.)
+                          <Banknote className="w-3 h-3" /> {t.paymentReceivedLabel}
                         </label>
                         <input
                           type="number"
@@ -1543,7 +1616,7 @@ export default function UdharScanner({
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="text-[10px] font-black uppercase text-emerald-300">Note</label>
+                        <label className="text-[10px] font-black uppercase text-emerald-300">{t.noteLabel}</label>
                         <input
                           type="text"
                           className={inputCls}
@@ -1621,16 +1694,20 @@ export default function UdharScanner({
                                 dir="ltr"
                                 className={inputCls}
                                 value={item.quantity}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const nextQty = parseFloat(e.target.value) || 0;
                                   updateItem(entry.tempId, item.tempId, {
-                                    quantity: parseFloat(e.target.value) || 0,
-                                  })
-                                }
+                                    quantity: nextQty,
+                                    suggestedPrice: item.matchedProductSalePrice
+                                      ? Number((nextQty * item.matchedProductSalePrice).toFixed(2))
+                                      : item.suggestedPrice,
+                                  });
+                                }}
                               />
                             </div>
                             <div className="space-y-1">
                               <label className="text-[9px] font-black uppercase tracking-widest text-muted-foreground">
-                                Unit
+                                {t.unitLabel}
                               </label>
                               <input
                                 type="text"
@@ -1733,7 +1810,7 @@ export default function UdharScanner({
 
                         {entry.bundleTotalPrice !== null && (
                           <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-black text-primary">Group Total (Rs.):</span>
+                            <span className="text-[11px] font-black text-primary">{t.groupTotalLabel}</span>
                             <input
                               type="number"
                               dir="ltr"
@@ -1797,6 +1874,36 @@ export default function UdharScanner({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {previewRefImage && (
+        <div
+          className="fixed inset-0 z-[130] bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setPreviewRefImage(null)}
+        >
+          <div
+            className="bg-card border border-border rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-border/50 flex items-center justify-between">
+              <span className="text-sm font-black">{previewRefImage.name}</span>
+              <button
+                type="button"
+                onClick={() => setPreviewRefImage(null)}
+                className="p-2 rounded-xl hover:bg-muted text-muted-foreground"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto bg-black p-4 flex items-center justify-center">
+              <img
+                src={previewRefImage.previewUrl}
+                alt={previewRefImage.name}
+                className="max-w-full max-h-[75vh] object-contain rounded-xl"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

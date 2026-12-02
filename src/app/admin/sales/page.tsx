@@ -1,8 +1,12 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import { api } from '@/lib/api';
+import { QUERY_KEYS } from '@/lib/queryClient';
+import { rankSearchMatches } from '@/lib/searchRank';
+import { formatRs, formatDatePK, buildWhatsAppUrl } from '@/lib/formatters';
 import {
   Search,
   Trash2,
@@ -18,11 +22,17 @@ import {
   Box,
   Hash,
   ShoppingBag,
-  Sparkles,
   Tag,
-  X
+  X,
+  PauseCircle,
+  PlayCircle,
+  Printer,
+  MessageCircle,
+  RefreshCw,
+  AlertCircle,
+  CheckCircle2,
+  Wallet
 } from 'lucide-react';
-
 
 interface Category {
   id: string;
@@ -36,6 +46,7 @@ interface Product {
   salePrice: number;
   stock: number;
   unit: string;
+  categoryId?: string;
   category?: Category;
 }
 
@@ -52,1275 +63,1237 @@ interface CartItem extends Product {
   rawQty?: string;
 }
 
+interface HeldBill {
+  id: string;
+  label: string;
+  savedAt: string;
+  cart: CartItem[];
+  discount: number;
+  isUdhar: boolean;
+  selectedCustomerId: string;
+  paidAmount: number;
+}
+
+interface ReceiptData {
+  kind: 'cash' | 'udhar' | 'payment';
+  createdAt: string;
+  customerName?: string;
+  customerPhone?: string;
+  items: { name: string; unit: string; quantity: number; priceAtTime: number }[];
+  subtotal: number;
+  discount: number;
+  total: number;
+  paidNow?: number;
+  note?: string;
+}
+
+const HELD_BILLS_STORAGE_KEY = 'pos_held_bills_v1';
+const WEIGHT_UNITS = new Set(['kg', 'liter', 'gram', 'bottle', 'litre', 'ml']);
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `pos_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export default function SalesPage() {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [customers, setCustomers] = useState<Customer[]>([]);
+  const queryClient = useQueryClient();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey());
+
   const [search, setSearch] = useState('');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [cart, setCart] = useState<CartItem[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
-  const [isUdhar, setIsUdhar] = useState(false);
+  const [saleMode, setSaleMode] = useState<'cash' | 'udhar' | 'payment'>('cash');
   const [loading, setLoading] = useState(false);
   const [discount, setDiscount] = useState(0);
   const [paidAmount, setPaidAmount] = useState(0);
-  const [isPaymentOnly, setIsPaymentOnly] = useState(false);
-  const [paymentAmount, setPaymentAmount] = useState("");
-  const [paymentNote, setPaymentNote] = useState("");
-  const [customerSearch, setCustomerSearch] = useState("");
+  const [paymentAmount, setPaymentAmount] = useState('');
+  const [paymentNote, setPaymentNote] = useState('');
+  const [customerSearch, setCustomerSearch] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+  const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
+  const [showHeldModal, setShowHeldModal] = useState(false);
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
 
-
-
-  const fetchData = async () => {
-    try {
-      const [prodRes, custRes] = await Promise.all([
-        api.get('/products'),
-        api.get('/customers')
-      ]);
-      setProducts(prodRes.data as Product[]);
-      setCustomers(custRes.data as Customer[]);
-    } catch (err) {
-      console.error("Failed to fetch data");
-    }
-
-  };
+  const isUdhar = saleMode === 'udhar';
+  const isPaymentOnly = saleMode === 'payment';
 
   useEffect(() => {
-    fetchData();
+    try {
+      const raw = localStorage.getItem(HELD_BILLS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setHeldBills(parsed);
+      }
+    } catch {
+      // ignore corrupted held bills storage
+    }
   }, []);
 
-  const addToCart = (product: Product) => {
-    const existing = cart.find(item => item.id === product.id);
-    if (existing) {
-      setCart(cart.map(item => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item));
-    } else {
-      setCart([...cart, { ...product, quantity: 1, mode: 'qty' }]);
+  const persistHeldBills = (next: HeldBill[]) => {
+    setHeldBills(next);
+    try {
+      localStorage.setItem(HELD_BILLS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
     }
   };
 
+  const productsQuery = useQuery<Product[]>({
+    queryKey: QUERY_KEYS.products,
+    queryFn: async () => {
+      const { data } = await api.get('/products');
+      return Array.isArray(data) ? data : [];
+    },
+    staleTime: 60 * 1000,
+  });
 
-  const removeFromCart = (id: string) => {
-    setCart(cart.filter(item => item.id !== id));
+  const customersQuery = useQuery<Customer[]>({
+    queryKey: QUERY_KEYS.customers,
+    queryFn: async () => {
+      const { data } = await api.get('/customers');
+      return Array.isArray(data) ? data : [];
+    },
+    staleTime: 60 * 1000,
+  });
+
+  const categoriesQuery = useQuery<Category[]>({
+    queryKey: QUERY_KEYS.categories,
+    queryFn: async () => {
+      const { data } = await api.get('/categories');
+      return Array.isArray(data) ? data : [];
+    },
+    staleTime: 2 * 60 * 1000,
+  });
+
+  const products = useMemo(() => productsQuery.data ?? [], [productsQuery.data]);
+  const customers = useMemo(() => customersQuery.data ?? [], [customersQuery.data]);
+  const categories = useMemo(() => categoriesQuery.data ?? [], [categoriesQuery.data]);
+
+  const refreshCatalog = () => {
+    queryClient.invalidateQueries({ queryKey: QUERY_KEYS.products });
+    queryClient.invalidateQueries({ queryKey: QUERY_KEYS.customers });
+    queryClient.invalidateQueries({ queryKey: QUERY_KEYS.stats });
   };
 
-  const updateQuantity = (id: string, quantity: number, raw?: string) => {
-    if (quantity <= 0) return removeFromCart(id);
-    setCart(cart.map(item => item.id === id ? { ...item, quantity, rawQty: raw } : item));
+  const addToCart = (product: Product) => {
+    if (product.stock <= 0) {
+      toast.error(`${product.name} is out of stock`);
+      return;
+    }
+    idempotencyKeyRef.current = makeIdempotencyKey();
+    setCart((prev) => {
+      const existing = prev.find((item) => item.id === product.id);
+      if (existing) {
+        const nextQty = Number((existing.quantity + 1).toFixed(3));
+        if (nextQty > product.stock) {
+          toast.error(`Only ${product.stock.toFixed(1)} ${product.unit} available in stock`);
+          return prev;
+        }
+        return prev.map((item) =>
+          item.id === product.id ? { ...item, quantity: nextQty, rawQty: undefined } : item
+        );
+      }
+      return [...prev, { ...product, quantity: Math.min(1, product.stock), mode: 'qty', rawQty: undefined }];
+    });
+  };
+
+  const removeFromCart = (id: string) => {
+    idempotencyKeyRef.current = makeIdempotencyKey();
+    setCart((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const updateQuantity = (id: string, nextQuantity: number | null, raw?: string, maxStock?: number) => {
+    idempotencyKeyRef.current = makeIdempotencyKey();
+    if (nextQuantity !== null && nextQuantity <= 0 && raw === undefined) {
+      removeFromCart(id);
+      return;
+    }
+    setCart((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        if (nextQuantity === null) {
+          return { ...item, rawQty: raw };
+        }
+        let clamped = nextQuantity;
+        const limit = maxStock ?? item.stock;
+        if (limit > 0 && clamped > limit) {
+          clamped = limit;
+          toast.error(`Max available stock: ${limit.toFixed(1)} ${item.unit}`);
+        }
+        return { ...item, quantity: Math.max(0.001, Number(clamped.toFixed(3))), rawQty: raw };
+      })
+    );
+  };
+
+  const commitRawInputOnBlur = (item: CartItem) => {
+    if (item.rawQty === undefined) return;
+    const trimmed = item.rawQty.trim();
+    const parsed = parseFloat(trimmed);
+    if (!trimmed || Number.isNaN(parsed) || parsed <= 0) {
+      setCart((prev) => prev.map((c) => (c.id === item.id ? { ...c, rawQty: undefined } : c)));
+    }
   };
 
   const toggleMode = (id: string) => {
-    setCart(cart.map(item => item.id === id ? { ...item, mode: item.mode === 'qty' ? 'price' : 'qty', rawQty: '' } : item));
+    setCart((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              mode: item.mode === 'qty' ? 'price' : 'qty',
+              rawQty: item.mode === 'qty' ? String(Math.round(item.quantity * item.salePrice)) : undefined,
+            }
+          : item
+      )
+    );
   };
 
-  const subtotal = cart.reduce((acc, item) => acc + (item.salePrice * item.quantity), 0);
-  const total = Math.max(0, subtotal - discount);
+  const subtotal = cart.reduce((acc, item) => acc + item.salePrice * item.quantity, 0);
+  const safeDiscount = Math.min(Math.max(0, discount || 0), subtotal);
+  const total = Math.max(0, subtotal - safeDiscount);
+  const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
+
+  const handleHoldBill = () => {
+    if (cart.length === 0) return toast.error('Cart is empty');
+    const bill: HeldBill = {
+      id: makeIdempotencyKey(),
+      label: selectedCustomer?.name || `Bill #${heldBills.length + 1}`,
+      savedAt: new Date().toISOString(),
+      cart,
+      discount: safeDiscount,
+      isUdhar,
+      selectedCustomerId,
+      paidAmount,
+    };
+    persistHeldBills([bill, ...heldBills].slice(0, 15));
+    setCart([]);
+    setDiscount(0);
+    setPaidAmount(0);
+    setSelectedCustomerId('');
+    setSaleMode('cash');
+    toast.success(`Bill held for ${bill.label}`);
+  };
+
+  const handleResumeHeldBill = (bill: HeldBill) => {
+    if (cart.length > 0) {
+      handleHoldBill();
+    }
+    setCart(bill.cart);
+    setDiscount(bill.discount || 0);
+    setSaleMode(bill.isUdhar ? 'udhar' : 'cash');
+    setSelectedCustomerId(bill.selectedCustomerId || '');
+    setPaidAmount(bill.paidAmount || 0);
+    persistHeldBills(heldBills.filter((b) => b.id !== bill.id));
+    setShowHeldModal(false);
+    idempotencyKeyRef.current = makeIdempotencyKey();
+    toast.success(`Resumed ${bill.label}`);
+  };
+
+  const handleDeleteHeldBill = (id: string) => {
+    persistHeldBills(heldBills.filter((b) => b.id !== id));
+  };
 
   const handleCheckout = async () => {
-    if (cart.length === 0) return toast.error("Cart is empty");
-    if (isUdhar && !selectedCustomerId) return toast.error("Please select a customer for Udhar");
+    if (loading) return;
+    if (cart.length === 0) return toast.error('Cart is empty');
+    if (isUdhar && !selectedCustomerId) return toast.error('Please select a customer for Udhar');
 
     setLoading(true);
+    const idempotencyKey = idempotencyKeyRef.current;
+    const receiptSnapshot: ReceiptData = {
+      kind: isUdhar ? 'udhar' : 'cash',
+      createdAt: new Date().toISOString(),
+      customerName: selectedCustomer?.name,
+      customerPhone: selectedCustomer?.phone,
+      items: cart.map((i) => ({
+        name: i.name,
+        unit: i.unit,
+        quantity: i.quantity,
+        priceAtTime: i.salePrice,
+      })),
+      subtotal,
+      discount: safeDiscount,
+      total,
+      paidNow: isUdhar ? Math.min(paidAmount || 0, total) : total,
+    };
+
     try {
       if (isUdhar) {
-        await api.post('/customers/transaction', {
-          customerId: selectedCustomerId,
-          items: cart.map(item => ({
-            productId: item.id,
-            quantity: item.quantity,
-            priceAtTime: item.salePrice
-          })),
-          description: `POS Udhar Sale: ${cart.map(i => i.name).join(', ')}`,
-          paidAmount: paidAmount
-        });
+        await api.post(
+          '/customers/transaction',
+          {
+            customerId: selectedCustomerId,
+            items: cart.map((item) => ({
+              productId: item.id,
+              quantity: item.quantity,
+              priceAtTime: item.salePrice,
+            })),
+            description: `POS Udhar Sale: ${cart.map((i) => i.name).join(', ')}`,
+            paidAmount: Math.max(0, paidAmount || 0),
+            discount: safeDiscount,
+          },
+          { headers: { 'X-Idempotency-Key': idempotencyKey } }
+        );
       } else {
-        await api.post('/orders', {
-          items: cart.map(item => ({
-            productId: item.id,
-            quantity: item.quantity,
-            priceAtTime: item.salePrice
-          })),
-          isUdhar: false
-        });
+        await api.post(
+          '/orders',
+          {
+            items: cart.map((item) => ({
+              productId: item.id,
+              quantity: item.quantity,
+              priceAtTime: item.salePrice,
+            })),
+            isUdhar: false,
+            discount: safeDiscount,
+          },
+          { headers: { 'X-Idempotency-Key': idempotencyKey } }
+        );
       }
-      toast.success("Sale recorded successfully! 🎉");
+
+      toast.success(isUdhar ? 'Udhar sale recorded!' : 'Cash sale recorded!');
+      setReceipt(receiptSnapshot);
       setCart([]);
       setSelectedCustomerId('');
-      setIsUdhar(false);
+      setCustomerSearch('');
+      setSaleMode('cash');
       setDiscount(0);
       setPaidAmount(0);
-      fetchData();
+      idempotencyKeyRef.current = makeIdempotencyKey();
+      refreshCatalog();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || "Failed to record sale");
+      toast.error(err.response?.data?.message || 'Failed to record sale');
     } finally {
       setLoading(false);
     }
   };
 
   const handlePaymentOnly = async () => {
-    if (!selectedCustomerId) return toast.error("Please select a customer");
-    if (!paymentAmount || parseFloat(paymentAmount) <= 0) return toast.error("Please enter a valid amount");
+    if (loading) return;
+    if (!selectedCustomerId) return toast.error('Please select a customer');
+    const parsed = parseFloat(paymentAmount);
+    if (Number.isNaN(parsed) || parsed <= 0) return toast.error('Please enter a valid payment amount');
 
     setLoading(true);
+    const idempotencyKey = idempotencyKeyRef.current;
     try {
-      await api.post('/customers/pay', {
-        customerId: selectedCustomerId,
-        amount: parseFloat(paymentAmount),
-        note: paymentNote || "Direct Udhar Payment"
+      await api.post(
+        '/customers/pay',
+        {
+          customerId: selectedCustomerId,
+          amount: parsed,
+          note: paymentNote || 'Direct Udhar Payment',
+        },
+        { headers: { 'X-Idempotency-Key': idempotencyKey } }
+      );
+      toast.success('Payment recorded!');
+      setReceipt({
+        kind: 'payment',
+        createdAt: new Date().toISOString(),
+        customerName: selectedCustomer?.name,
+        customerPhone: selectedCustomer?.phone,
+        items: [],
+        subtotal: parsed,
+        discount: 0,
+        total: parsed,
+        paidNow: parsed,
+        note: paymentNote || 'Direct Udhar Payment',
       });
-      toast.success("Payment recorded successfully! 💰");
-      setIsPaymentOnly(false);
-      setPaymentAmount("");
-      setPaymentNote("");
-      setSelectedCustomerId("");
-      fetchData();
+      setPaymentAmount('');
+      setPaymentNote('');
+      setSelectedCustomerId('');
+      setCustomerSearch('');
+      idempotencyKeyRef.current = makeIdempotencyKey();
+      refreshCatalog();
     } catch (err: any) {
-      toast.error(err.response?.data?.message || "Failed to record payment");
+      toast.error(err.response?.data?.message || 'Failed to record payment');
     } finally {
       setLoading(false);
     }
   };
 
-  const filteredProducts = products
-    .filter(p => {
-      if (!search) return true;
-      const searchLower = search.toLowerCase();
-      const nameLower = p.name.toLowerCase();
-      const skuLower = (p.sku || '').toLowerCase();
-      
-      const words = searchLower.split(/\s+/).filter(w => w.length > 0);
-      return words.every(word => nameLower.includes(word) || skuLower.includes(word));
-    })
-    .sort((a, b) => {
-      if (!search) return 0;
-      const searchLower = search.toLowerCase();
-      const aName = a.name.toLowerCase();
-      const bName = b.name.toLowerCase();
-      const aSku = (a.sku || '').toLowerCase();
-      const bSku = (b.sku || '').toLowerCase();
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (isPaymentOnly) {
+          handlePaymentOnly();
+        } else if (cart.length > 0) {
+          handleCheckout();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
-      const aExact = aName === searchLower || aSku === searchLower;
-      const bExact = bName === searchLower || bSku === searchLower;
-      if (aExact && !bExact) return -1;
-      if (!aExact && bExact) return 1;
+  const filteredProducts = useMemo(() => {
+    const byCategory =
+      selectedCategoryId === 'ALL'
+        ? products
+        : products.filter(
+            (p) => p.categoryId === selectedCategoryId || p.category?.id === selectedCategoryId
+          );
+    return rankSearchMatches(byCategory, search, (p) => [p.name, p.sku]);
+  }, [products, selectedCategoryId, search]);
 
-      const aStarts = aName.startsWith(searchLower) || aSku.startsWith(searchLower);
-      const bStarts = bName.startsWith(searchLower) || bSku.startsWith(searchLower);
-      if (aStarts && !bStarts) return -1;
-      if (!aStarts && bStarts) return 1;
+  const filteredCustomers = useMemo(
+    () => rankSearchMatches(customers, customerSearch, (c) => [c.name, c.phone], 40),
+    [customers, customerSearch]
+  );
 
-      return aName.localeCompare(bName);
-    });
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && search.trim()) {
+      const q = search.trim().toLowerCase();
+      const exactSku = products.find((p) => (p.sku || '').toLowerCase() === q);
+      const target = exactSku || (filteredProducts.length === 1 ? filteredProducts[0] : null);
+      if (target) {
+        e.preventDefault();
+        addToCart(target);
+        setSearch('');
+      }
+    }
+  };
+
+  const whatsappReceiptLink = useMemo(() => {
+    if (!receipt || !receipt.customerPhone) return '';
+    const lines = [
+      `Assalam-o-Alaikum ${receipt.customerName || ''},`,
+      receipt.kind === 'payment'
+        ? `Payment Received: ${formatRs(receipt.total)}`
+        : `Bill Total: ${formatRs(receipt.total)}${receipt.discount > 0 ? ` (Discount: ${formatRs(receipt.discount)})` : ''}`,
+      ...receipt.items.map(
+        (i) => `- ${i.name} (${i.quantity} ${i.unit}) = ${formatRs(i.quantity * i.priceAtTime)}`
+      ),
+      receipt.kind === 'udhar' && receipt.paidNow !== undefined
+        ? `Paid Now: ${formatRs(receipt.paidNow)} | Added to Udhar: ${formatRs(Math.max(0, receipt.total - receipt.paidNow))}`
+        : null,
+      receipt.note ? `Note: ${receipt.note}` : null,
+      `Date: ${formatDatePK(receipt.createdAt)}`,
+      `Thank you!`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return buildWhatsAppUrl(receipt.customerPhone, lines);
+  }, [receipt]);
 
   return (
-    <>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;500;600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600&display=swap');
-
-        .pos-root {
-          font-family: 'DM Sans', sans-serif;
-        }
-        .pos-root * { box-sizing: border-box; }
-
-        .syne { font-family: 'Syne', sans-serif; }
-
-        /* Scrollbar hide */
-        .no-sb::-webkit-scrollbar { display: none; }
-        .no-sb { -ms-overflow-style: none; scrollbar-width: none; }
-
-        /* Glass card */
-        .glass {
-          background: rgba(255,255,255,0.03);
-          backdrop-filter: blur(20px);
-          -webkit-backdrop-filter: blur(20px);
-          border: 1px solid rgba(255,255,255,0.07);
-        }
-        .glass-hover:hover {
-          background: rgba(255,255,255,0.055);
-          border-color: rgba(251,191,36,0.25);
-          transform: translateY(-2px);
-          box-shadow: 0 20px 60px rgba(0,0,0,0.4), 0 0 0 1px rgba(251,191,36,0.1);
-        }
-
-        /* Amber glow button */
-        .btn-amber {
-          background: linear-gradient(135deg, #f59e0b, #d97706);
-          box-shadow: 0 4px 24px rgba(245,158,11,0.35), 0 0 0 1px rgba(245,158,11,0.2);
-          color: #0a0a0f;
-          transition: all 0.2s ease;
-        }
-        .btn-amber:hover:not(:disabled) {
-          box-shadow: 0 8px 36px rgba(245,158,11,0.5), 0 0 0 1px rgba(245,158,11,0.3);
-          transform: translateY(-1px);
-        }
-        .btn-amber:active:not(:disabled) { transform: translateY(0); }
-
-        /* Rose glow button */
-        .btn-rose {
-          background: linear-gradient(135deg, #f43f5e, #e11d48);
-          box-shadow: 0 4px 24px rgba(244,63,94,0.35), 0 0 0 1px rgba(244,63,94,0.2);
-          color: #fff;
-          transition: all 0.2s ease;
-        }
-        .btn-rose:hover:not(:disabled) {
-          box-shadow: 0 8px 36px rgba(244,63,94,0.5);
-          transform: translateY(-1px);
-        }
-
-        /* Product card animation */
-        .prod-card {
-          transition: all 0.25s cubic-bezier(0.34,1.56,0.64,1);
-        }
-        .prod-card:hover { transform: translateY(-4px) scale(1.01); }
-
-        /* Pill badge */
-        .pill-amber {
-          background: rgba(245,158,11,0.12);
-          color: #fbbf24;
-          border: 1px solid rgba(245,158,11,0.2);
-        }
-        .pill-rose {
-          background: rgba(244,63,94,0.12);
-          color: #fb7185;
-          border: 1px solid rgba(244,63,94,0.2);
-        }
-        .pill-muted {
-          background: rgba(255,255,255,0.06);
-          color: rgba(255,255,255,0.4);
-          border: 1px solid rgba(255,255,255,0.08);
-        }
-
-        /* Icon container */
-        .icon-amber {
-          background: linear-gradient(135deg, rgba(245,158,11,0.2), rgba(217,119,6,0.15));
-          border: 1px solid rgba(245,158,11,0.2);
-          color: #fbbf24;
-        }
-        .icon-rose {
-          background: linear-gradient(135deg, rgba(244,63,94,0.2), rgba(225,29,72,0.15));
-          border: 1px solid rgba(244,63,94,0.2);
-          color: #fb7185;
-        }
-
-        /* Cart item */
-        .cart-item {
-          background: rgba(255,255,255,0.02);
-          border: 1px solid rgba(255,255,255,0.06);
-          transition: all 0.2s ease;
-        }
-        .cart-item:hover {
-          background: rgba(255,255,255,0.04);
-          border-color: rgba(245,158,11,0.15);
-        }
-
-        /* Quick chip */
-        .qty-chip {
-          background: rgba(255,255,255,0.05);
-          border: 1px solid rgba(255,255,255,0.08);
-          color: rgba(255,255,255,0.5);
-          transition: all 0.15s ease;
-          cursor: pointer;
-        }
-        .qty-chip:hover {
-          background: rgba(245,158,11,0.12);
-          border-color: rgba(245,158,11,0.3);
-          color: #fbbf24;
-        }
-
-        /* Divider */
-        .divider { border-color: rgba(255,255,255,0.06); }
-
-        /* Stepper */
-        .stepper-btn {
-          background: rgba(255,255,255,0.05);
-          border: 1px solid rgba(255,255,255,0.08);
-          transition: all 0.15s ease;
-          color: rgba(255,255,255,0.6);
-        }
-        .stepper-btn:hover {
-          background: rgba(245,158,11,0.12);
-          border-color: rgba(245,158,11,0.3);
-          color: #fbbf24;
-        }
-
-        /* Payment toggle */
-        .pay-toggle {
-          background: rgba(255,255,255,0.03);
-          border: 1.5px solid rgba(255,255,255,0.08);
-          color: rgba(255,255,255,0.4);
-          transition: all 0.2s ease;
-        }
-        .pay-toggle:hover { border-color: rgba(255,255,255,0.15); color: rgba(255,255,255,0.7); }
-        .pay-toggle.active-cash {
-          background: rgba(245,158,11,0.08);
-          border-color: rgba(245,158,11,0.4);
-          color: #fbbf24;
-          box-shadow: 0 0 20px rgba(245,158,11,0.1);
-        }
-        .pay-toggle.active-udhar {
-          background: rgba(244,63,94,0.08);
-          border-color: rgba(244,63,94,0.4);
-          color: #fb7185;
-          box-shadow: 0 0 20px rgba(244,63,94,0.1);
-        }
-
-        /* Search bar */
-        .search-bar {
-          background: rgba(255,255,255,0.04);
-          border: 1.5px solid rgba(255,255,255,0.08);
-          color: #fff;
-          transition: all 0.2s ease;
-        }
-        .search-bar::placeholder { color: rgba(255,255,255,0.25); }
-        .search-bar:focus {
-          outline: none;
-          border-color: rgba(245,158,11,0.4);
-          background: rgba(255,255,255,0.06);
-          box-shadow: 0 0 0 3px rgba(245,158,11,0.08);
-        }
-
-        /* Select */
-        .cust-select {
-          background: rgba(255,255,255,0.04);
-          border: 1.5px solid rgba(255,255,255,0.1);
-          color: #fff;
-          appearance: none;
-          transition: all 0.2s ease;
-        }
-        .cust-select:focus {
-          outline: none;
-          border-color: rgba(244,63,94,0.5);
-          box-shadow: 0 0 0 3px rgba(244,63,94,0.08);
-        }
-        .cust-select option { background: #1a1a2e; color: #fff; }
-
-        /* Fade in */
-        @keyframes fadeUp {
-          from { opacity: 0; transform: translateY(12px); }
-          to   { opacity: 1; transform: translateY(0); }
-        }
-        .fade-up { animation: fadeUp 0.4s ease forwards; }
-
-        /* Cart badge */
-        .in-cart-badge {
-          background: linear-gradient(135deg, #f59e0b, #d97706);
-          color: #0a0a0f;
-          font-size: 9px;
-          font-weight: 800;
-          letter-spacing: 0.03em;
-        }
-
-        /* Number input */
-        input[type=number]::-webkit-inner-spin-button,
-        input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-        input[type=number] { -moz-appearance: textfield; }
-
-        /* Total amount shine */
-        .total-amount {
-          background: linear-gradient(135deg, #fbbf24, #f59e0b, #fcd34d);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
-          background-clip: text;
-        }
-        .total-amount-rose {
-          background: linear-gradient(135deg, #fb7185, #f43f5e, #fda4af);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
-          background-clip: text;
-        }
-
-        /* Background noise texture */
-        .bg-noise {
-          background-color: #0c0c14;
-          background-image: 
-            radial-gradient(ellipse at 20% 50%, rgba(245,158,11,0.04) 0%, transparent 60%),
-            radial-gradient(ellipse at 80% 20%, rgba(99,102,241,0.03) 0%, transparent 50%);
-        }
-      `}</style>
-
-      <div className="pos-root bg-noise" style={{ minHeight: '100%', padding: '0' }}>
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 380px',
-            gap: '20px',
-            height: 'calc(100vh)',
-          }}
-          className="fade-up"
-        >
-          {/* ═══════════════════════════════════════
-              LEFT — Product Catalog
-          ═══════════════════════════════════════ */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minHeight: 0 }}>
-
-            {/* Search */}
-            <div style={{ position: 'relative' }}>
-              <Search
-                style={{
-                  position: 'absolute', left: '16px', top: '50%',
-                  transform: 'translateY(-50%)', width: '18px', height: '18px',
-                  color: 'rgba(255,255,255,0.3)', pointerEvents: 'none'
-                }}
-              />
+    <div className="pos-root space-y-4">
+      <div className="no-print grid grid-cols-1 lg:grid-cols-[1fr_410px] gap-5 min-h-[calc(100vh-8.5rem)]">
+        {/* LEFT — Product Catalog */}
+        <div className="flex flex-col gap-3 min-w-0">
+          {/* Search + Held Bills Bar */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-4 h-4 text-muted-foreground absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={searchInputRef}
                 type="text"
-                placeholder="Search products by name or SKU…"
-                className="search-bar"
-                style={{
-                  width: '100%', borderRadius: '16px',
-                  padding: '14px 18px 14px 48px',
-                  fontSize: '14px', fontWeight: 600,
-                }}
+                aria-label="Search products by name or SKU"
+                placeholder="Search products or scan barcode (Enter to add, F2 to focus)..."
+                className="w-full bg-card/80 border border-border/60 rounded-2xl pl-11 pr-10 py-3 text-sm font-semibold text-foreground placeholder:text-muted-foreground/60 outline-none focus:ring-2 focus:ring-amber-500/40"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg text-muted-foreground hover:text-foreground"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
-            {/* Grid */}
-            <div
-              className="no-sb"
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
-                gap: '12px',
-                overflowY: 'auto',
-                paddingBottom: '8px',
-                paddingRight: '4px',
-                flex: 1,
-                alignContent: 'start',
-              }}
+            <button
+              type="button"
+              onClick={() => setShowHeldModal(true)}
+              className="px-3.5 py-3 rounded-2xl bg-card border border-border/60 hover:border-amber-500/40 text-xs font-black uppercase tracking-wider flex items-center gap-2 text-foreground"
             >
-              {filteredProducts.map((p, i) => {
-                const cartItem = cart.find(item => item.id === p.id);
+              <PlayCircle className="w-4 h-4 text-amber-400" />
+              Held ({heldBills.length})
+            </button>
+
+            <button
+              type="button"
+              onClick={refreshCatalog}
+              aria-label="Refresh products and customers"
+              className="p-3 rounded-2xl bg-card border border-border/60 hover:bg-muted text-muted-foreground hover:text-foreground"
+            >
+              <RefreshCw className={`w-4 h-4 ${productsQuery.isFetching ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+
+          {/* Category Filter Chips */}
+          {categories.length > 0 && (
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+              <button
+                type="button"
+                onClick={() => setSelectedCategoryId('ALL')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all border ${
+                  selectedCategoryId === 'ALL'
+                    ? 'bg-amber-500 text-black border-amber-400'
+                    : 'bg-card/70 text-muted-foreground border-border/50 hover:text-foreground'
+                }`}
+              >
+                All ({products.length})
+              </button>
+              {categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setSelectedCategoryId(cat.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all border ${
+                    selectedCategoryId === cat.id
+                      ? 'bg-amber-500 text-black border-amber-400'
+                      : 'bg-card/70 text-muted-foreground border-border/50 hover:text-foreground'
+                  }`}
+                >
+                  {cat.name}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Error Retry */}
+          {productsQuery.isError && (
+            <div className="flex items-center justify-between p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30">
+              <div className="flex items-center gap-2 text-xs font-bold text-rose-300">
+                <AlertCircle className="w-4 h-4" />
+                Failed to load products catalog.
+              </div>
+              <button
+                type="button"
+                onClick={() => productsQuery.refetch()}
+                className="px-3 py-1.5 rounded-xl bg-rose-500 text-white text-xs font-black"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Product Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 overflow-y-auto pr-1 pb-4 flex-1 content-start max-h-[65vh] lg:max-h-[calc(100vh-14rem)]">
+            {productsQuery.isLoading &&
+              Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="h-52 rounded-2xl shimmer border border-border/30" />
+              ))}
+
+            {!productsQuery.isLoading &&
+              filteredProducts.map((p) => {
+                const cartItem = cart.find((item) => item.id === p.id);
                 const inCart = !!cartItem;
-                const isWeight = ['kg', 'liter', 'gram', 'bottle', 'litre'].includes(p.unit);
+                const isWeight = WEIGHT_UNITS.has(p.unit);
+                const outOfStock = p.stock <= 0;
 
                 return (
                   <div
                     key={p.id}
-                    className={`glass prod-card ${p.stock <= 0 ? '' : ''}`}
-                    style={{
-                      borderRadius: '20px',
-                      padding: '16px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      minHeight: '280px',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                      position: 'relative',
-                      overflow: 'hidden',
-                      opacity: p.stock <= 0 ? 0.4 : 1,
-                      cursor: p.stock <= 0 ? 'not-allowed' : 'default',
-                      animationDelay: `${i * 0.03}s`,
-                    }}
+                    className={`relative rounded-2xl p-4 bg-card/80 border transition-all flex flex-col justify-between gap-3 ${
+                      inCart
+                        ? 'border-amber-500/50 bg-amber-500/5'
+                        : 'border-border/50 hover:border-amber-500/30'
+                    } ${outOfStock ? 'opacity-50' : ''}`}
                   >
-                    {/* In-cart badge */}
                     {inCart && (
-                      <div
-                        className="in-cart-badge"
-                        style={{
-                          position: 'absolute', top: 0, right: 0,
-                          padding: '3px 10px',
-                          borderRadius: '0 20px 0 12px',
-                        }}
-                      >
-                        {cartItem.quantity} in cart
+                      <div className="absolute top-0 right-0 px-2.5 py-0.5 rounded-bl-xl rounded-tr-2xl bg-amber-500 text-black text-[10px] font-black">
+                        {cartItem.quantity} {p.unit}
                       </div>
                     )}
-                    {/* Top Content Group */}
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                      {/* Icon */}
-                      <div
-                        className="icon-amber"
-                        style={{
-                          width: '40px', height: '40px', borderRadius: '12px',
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                        }}
-                      >
-                        <Package style={{ width: '18px', height: '18px' }} />
+
+                    <div className="space-y-2.5">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/20 text-amber-400 flex items-center justify-center">
+                        <Package className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-foreground line-clamp-2 leading-snug">{p.name}</p>
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
+                            {p.category?.name || 'General'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between pt-2 border-t border-border/40">
+                        <span className="text-base font-black text-amber-400">{formatRs(p.salePrice)}</span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            outOfStock
+                              ? 'bg-rose-500/15 text-rose-400'
+                              : p.stock <= 5
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'bg-muted text-muted-foreground'
+                          }`}
+                        >
+                          {outOfStock ? 'Out' : `${p.stock.toFixed(1)} ${p.unit}`}
+                        </span>
                       </div>
 
-                      {/* Name & category */}
-                    <div>
-                      <p
-                        style={{ fontSize: '14px', fontWeight: 600, color: '#fff' }}
-                      >
-                        {p.name}
-                      </p>
-                      <span
-                        className="pill-muted"
-                        style={{
-                          fontSize: '11px', fontWeight: 600,
-                          textTransform: 'uppercase',
-                          padding: '2px 7px', borderRadius: '20px',
-                        }}
-                      >
-                        {p.category?.name || 'General'}
-                      </span>
-                    </div>
-
-                    {/* Price & stock */}
-                    <div
-                      style={{
-                        display: 'flex', alignItems: 'center',
-                        justifyContent: 'space-between',
-                        borderTop: '1px solid rgba(255,255,255,0.06)',
-                        paddingTop: '10px',
-                      }}
-                    >
-                      <p
-                        style={{ fontSize: '16px', fontWeight: 700, color: '#fbbf24' }}
-                      >
-                        ₨{p.salePrice}
-                      </p>
-                      <span
-                        className={p.stock <= 5 ? 'pill-rose' : 'pill-muted'}
-                        style={{
-                          fontSize: '11px', fontWeight: 600,
-                          padding: '2px 7px', borderRadius: '20px',
-                        }}
-                      >
-                        {p.stock.toFixed(1)} {p.unit}
-                      </span>
-                    </div>
-                  </div>
-
-                    {/* Add / quantity */}
-                    {!inCart ? (
-                      <button
-                        onClick={() => addToCart(p)}
-                        disabled={p.stock <= 0}
-                        className="syne"
-                        style={{
-                          width: '100%', padding: '9px 0',
-                          borderRadius: '12px',
-                          background: 'rgba(245,158,11,0.1)',
-                          border: '1px solid rgba(245,158,11,0.2)',
-                          color: '#fbbf24',
-                          fontSize: '12px', fontWeight: 700,
-                          textTransform: 'uppercase',
-                          cursor: 'pointer',
-                          transition: 'all 0.15s ease',
-                        }}
-                        onMouseEnter={e => {
-                          (e.target as HTMLElement).style.background = 'rgba(245,158,11,0.2)';
-                          (e.target as HTMLElement).style.borderColor = 'rgba(245,158,11,0.4)';
-                        }}
-                        onMouseLeave={e => {
-                          (e.target as HTMLElement).style.background = 'rgba(245,158,11,0.1)';
-                          (e.target as HTMLElement).style.borderColor = 'rgba(245,158,11,0.2)';
-                        }}
-                      >
-                        + Add to Cart
-                      </button>
-                    ) : (
-                      <div
-                        style={{
-                          display: 'flex', alignItems: 'center', gap: '6px',
-                          background: 'rgba(255,255,255,0.04)',
-                          borderRadius: '12px', padding: '4px',
-                          border: '1px solid rgba(255,255,255,0.08)',
-                        }}
-                      >
+                      {!inCart ? (
                         <button
-                          onClick={() => updateQuantity(p.id, cartItem.quantity - (isWeight ? 0.25 : 1))}
-                          className="stepper-btn"
-                          style={{
-                            flex: 1, padding: '7px 0', borderRadius: '9px',
-                            cursor: 'pointer', display: 'flex',
-                            alignItems: 'center', justifyContent: 'center',
-                          }}
-                        >
-                          <Minus style={{ width: '11px', height: '11px' }} />
-                        </button>
-                        <span
-                          className="syne"
-                          style={{ flex: 1, textAlign: 'center', fontSize: '14px', fontWeight: 700, color: '#fbbf24' }}
-                        >
-                          {cartItem.quantity} {p.unit}
-                        </span>
-                        <button
+                          type="button"
                           onClick={() => addToCart(p)}
-                          className="stepper-btn"
-                          style={{
-                            flex: 1, padding: '7px 0', borderRadius: '9px',
-                            cursor: 'pointer', display: 'flex',
-                            alignItems: 'center', justifyContent: 'center',
-                          }}
+                          disabled={outOfStock}
+                          className="w-full py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-black uppercase tracking-wider disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         >
-                          <Plus style={{ width: '11px', height: '11px' }} />
+                          {outOfStock ? 'Out of Stock' : '+ Add to Cart'}
                         </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {filteredProducts.length === 0 && (
-                <div
-                  style={{
-                    gridColumn: '1/-1', display: 'flex', flexDirection: 'column',
-                    alignItems: 'center', justifyContent: 'center',
-                    padding: '60px 20px', gap: '12px',
-                  }}
-                >
-                  <div
-                    className="icon-amber"
-                    style={{
-                      width: '56px', height: '56px', borderRadius: '18px',
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    }}
-                  >
-                    <ShoppingBag style={{ width: '24px', height: '24px' }} />
-                  </div>
-                  <p className="syne" style={{ color: 'rgba(255,255,255,0.4)', fontSize: '15px', fontWeight: 500 }}>
-                    No products found
-                  </p>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* ═══════════════════════════════════════
-              RIGHT — Cart & Checkout
-          ═══════════════════════════════════════ */}
-          <div
-            className="glass"
-            style={{
-              borderRadius: '28px',
-              display: 'flex',
-              flexDirection: 'column',
-              overflow: 'hidden',
-            }}
-          >
-            {/* Header */}
-            <div
-              style={{
-                padding: '20px 22px 18px',
-                borderBottom: '1px solid rgba(255,255,255,0.06)',
-                background: 'rgba(255,255,255,0.02)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                <div
-                  className="icon-amber"
-                  style={{
-                    width: '42px', height: '42px', borderRadius: '14px',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  }}
-                >
-                  <ShoppingCart style={{ width: '18px', height: '18px' }} />
-                </div>
-                <div>
-                  <h3
-                    className="syne"
-                    style={{ fontSize: '16px', fontWeight: 800, color: '#fff', letterSpacing: '-0.01em' }}
-                  >
-                    Current Sale
-                  </h3>
-                  <p style={{ fontSize: '10px', color: 'rgba(255,255,255,0.35)', fontWeight: 500, letterSpacing: '0.08em', textTransform: 'uppercase', marginTop: '2px' }}>
-                    {cart.length} item{cart.length !== 1 ? 's' : ''} · ₨{subtotal.toFixed(0)}
-                  </p>
-                </div>
-                {cart.length > 0 && (
-                  <div
-                    className="syne in-cart-badge"
-                    style={{
-                      marginLeft: 'auto', padding: '4px 12px',
-                      borderRadius: '20px', fontSize: '11px', fontWeight: 800,
-                    }}
-                  >
-                    {cart.reduce((acc, i) => acc + i.quantity, 0).toFixed(1)} qty
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Cart items */}
-            <div
-              className="no-sb"
-              style={{
-                flex: 1, overflowY: 'auto',
-                padding: '14px 14px 8px',
-                display: 'flex', flexDirection: 'column', gap: '10px',
-              }}
-            >
-              {cart.length === 0 && !isPaymentOnly ? (
-                <div
-                  style={{
-                    height: '100%', display: 'flex',
-                    flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-                    gap: '14px', padding: '40px 20px',
-                  }}
-                >
-                  <div
-                    style={{
-                      width: '64px', height: '64px', borderRadius: '22px',
-                      background: 'rgba(255,255,255,0.03)',
-                      border: '1px solid rgba(255,255,255,0.06)',
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    }}
-                  >
-                    <ShoppingCart style={{ width: '26px', height: '26px', color: 'rgba(255,255,255,0.1)' }} />
-                  </div>
-                  <div style={{ textAlign: 'center' }}>
-                    <p className="syne" style={{ color: 'rgba(255,255,255,0.3)', fontSize: '13px', fontWeight: 700 }}>
-                      Cart is empty
-                    </p>
-                    <p style={{ color: 'rgba(255,255,255,0.15)', fontSize: '11px', marginTop: '4px', letterSpacing: '0.05em' }}>
-                      Select products to begin
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {cart.map(item => {
-
-                  const isWeight = ['kg', 'liter', 'gram', 'bottle', 'litre'].includes(item.unit);
-
-                  return (
-                    <div key={item.id} className="cart-item" style={{ borderRadius: '18px', padding: '14px' }}>
-                      {/* Top row */}
-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
-                        <div
-                          className="icon-amber"
-                          style={{
-                            width: '36px', height: '36px', borderRadius: '11px',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {item.unit === 'kg' ? <Scale style={{ width: '15px', height: '15px' }} /> :
-                            item.unit === 'liter' ? <Milk style={{ width: '15px', height: '15px' }} /> :
-                              item.unit === 'packet' ? <Box style={{ width: '15px', height: '15px' }} /> :
-                                <Hash style={{ width: '15px', height: '15px' }} />}
-                        </div>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <p
-                            className="syne"
-                            style={{
-                              fontSize: '12px', fontWeight: 700, color: '#fff',
-                              lineHeight: 1.4, marginBottom: '2px',
-                              whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {item.name}
-                          </p>
-                          <p style={{ fontSize: '10px', color: 'rgba(255,255,255,0.35)', fontWeight: 500 }}>
-                            ₨{item.salePrice} / {item.unit}
-                          </p>
-                        </div>
-                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                          <p className="syne" style={{ fontSize: '13px', fontWeight: 800, color: '#fbbf24' }}>
-                            ₨{(item.salePrice * item.quantity).toFixed(0)}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() => removeFromCart(item.id)}
-                          style={{
-                            padding: '4px', borderRadius: '8px', cursor: 'pointer',
-                            background: 'transparent', border: 'none',
-                            color: 'rgba(255,255,255,0.2)', transition: 'all 0.15s ease',
-                            flexShrink: 0,
-                          }}
-                          onMouseEnter={e => (e.currentTarget.style.color = '#fb7185')}
-                          onMouseLeave={e => (e.currentTarget.style.color = 'rgba(255,255,255,0.2)')}
-                        >
-                          <Trash2 style={{ width: '13px', height: '13px' }} />
-                        </button>
-                      </div>
-
-                      {/* Quick presets */}
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '10px' }}>
-                        {isWeight
-                          ? [0.25, 0.5, 1, 2, 5].map(v => (
-                            <button
-                              key={v}
-                              onClick={() => updateQuantity(item.id, v)}
-                              className="qty-chip syne"
-                              style={{ padding: '3px 8px', borderRadius: '8px', fontSize: '9px', fontWeight: 800, letterSpacing: '0.05em' }}
-                            >
-                              {item.unit === 'bottle' || item.unit === 'liter' || item.unit === 'litre'
-                                ? `${v}ltr`
-                                : v >= 1 ? `${v}kg` : `${v * 1000}g`}
-                            </button>
-                          ))
-                          : [1, 2, 5, 10, 12, 24].map(v => (
-                            <button
-                              key={v}
-                              onClick={() => updateQuantity(item.id, v)}
-                              className="qty-chip syne"
-                              style={{ padding: '3px 8px', borderRadius: '8px', fontSize: '9px', fontWeight: 800, letterSpacing: '0.05em' }}
-                            >
-                              {v} {item.unit === 'packet' ? 'pkt' : item.unit === 'bottle' ? 'btl' : 'pcs'}
-                            </button>
-                          ))
-                        }
-                      </div>
-
-                      {/* Stepper */}
-                      <div
-                        style={{
-                          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                          marginTop: '10px', paddingTop: '10px',
-                          borderTop: '1px solid rgba(255,255,255,0.05)',
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: 'flex', alignItems: 'center', gap: '2px',
-                            background: 'rgba(255,255,255,0.03)', borderRadius: '12px', padding: '3px',
-                            border: '1px solid rgba(255,255,255,0.06)',
-                          }}
-                        >
+                      ) : (
+                        <div className="flex items-center gap-1 bg-background/60 border border-border/60 rounded-xl p-1">
                           <button
-                            onClick={() => updateQuantity(item.id, item.quantity - (isWeight ? 0.1 : 1))}
-                            className="stepper-btn"
-                            style={{ width: '30px', height: '30px', borderRadius: '9px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                            type="button"
+                            onClick={() => updateQuantity(p.id, cartItem.quantity - (isWeight ? 0.25 : 1))}
+                            aria-label={`Decrease quantity for ${p.name}`}
+                            className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground hover:text-amber-400"
                           >
-                            <Minus style={{ width: '12px', height: '12px' }} />
+                            <Minus className="w-3.5 h-3.5" />
                           </button>
-                          <div className="flex flex-col items-center">
-                            <div className="flex bg-white/5 rounded-lg p-0.5 mb-1 scale-75">
-                              <button 
-                                onClick={() => toggleMode(item.id)}
-                                className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase transition-all ${item.mode === 'qty' ? 'bg-amber-500 text-black' : 'text-white/40'}`}
-                              >Qty</button>
-                              <button 
-                                onClick={() => toggleMode(item.id)}
-                                className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase transition-all ${item.mode === 'price' ? 'bg-amber-500 text-black' : 'text-white/40'}`}
-                              >Price</button>
-                            </div>
-                            <input
-                              type="text"
-                              className="syne"
-                              style={{
-                                width: '60px', textAlign: 'center', background: 'transparent',
-                                border: 'none', outline: 'none', fontSize: '12px', fontWeight: 800,
-                                color: '#fbbf24',
-                              }}
-                              value={item.rawQty !== undefined ? item.rawQty : item.quantity}
-                              placeholder={item.mode === 'price' ? "Rs" : "Qty"}
-                              onChange={e => {
-                                const val = e.target.value;
-                                const num = parseFloat(val);
-                                if (item.mode === 'price') {
-                                  if (!isNaN(num)) updateQuantity(item.id, num / item.salePrice, val);
-                                  else updateQuantity(item.id, 0, val);
-                                } else {
-                                  if (!isNaN(num)) updateQuantity(item.id, num, val);
-                                  else updateQuantity(item.id, 0, val);
-                                }
-                              }}
-                            />
-                            {item.mode === 'price' && (
-                              <span style={{ fontSize: '8px', color: 'rgba(255,255,255,0.3)', fontWeight: 700 }}>
-                                {item.quantity.toFixed(2)} {item.unit}
-                              </span>
-                            )}
-                          </div>
+                          <span className="flex-1 text-center text-xs font-black text-amber-400">
+                            {cartItem.quantity} {p.unit}
+                          </span>
                           <button
-                            onClick={() => updateQuantity(item.id, item.quantity + (isWeight ? 0.1 : 1))}
-                            className="stepper-btn"
-                            style={{ width: '30px', height: '30px', borderRadius: '9px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                            type="button"
+                            onClick={() => addToCart(p)}
+                            aria-label={`Increase quantity for ${p.name}`}
+                            className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground hover:text-amber-400"
                           >
-                            <Plus style={{ width: '12px', height: '12px' }} />
+                            <Plus className="w-3.5 h-3.5" />
                           </button>
-                        </div>
-                        <span
-                          className="pill-amber"
-                          style={{ fontSize: '11px', fontWeight: 600, padding: '4px 10px', borderRadius: '20px' }}
-                        >
-                          {item.quantity.toFixed(1)} {item.unit}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-                </>
-              )}
-              {/* Payment Only Form */}
-              {isPaymentOnly && (
-                <div style={{ flex: 1, padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <h4 className="syne" style={{ color: '#fff', fontSize: '18px', fontWeight: 800 }}>Direct Payment</h4>
-                    <button 
-                      onClick={() => setIsPaymentOnly(false)}
-                      style={{ color: 'rgba(255,255,255,0.3)', background: 'none', border: 'none', cursor: 'pointer' }}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                  
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <label style={{ fontSize: '11px', color: 'rgba(255,255,255,0.4)', fontWeight: 700, textTransform: 'uppercase' }}>Select Customer</label>
-                    <div className="relative">
-                      <div className="relative">
-                        <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
-                        <input
-                          type="text"
-                          className="search-bar"
-                          style={{ width: '100%', padding: '14px 14px 14px 44px', borderRadius: '16px', fontSize: '14px', fontWeight: 600 }}
-                          placeholder="Search customer by name or phone..."
-                          value={selectedCustomerId ? (customers.find(c => c.id === selectedCustomerId)?.name || '') : customerSearch}
-                          onChange={(e) => {
-                            setCustomerSearch(e.target.value);
-                            setSelectedCustomerId("");
-                            setShowCustomerDropdown(true);
-                          }}
-                          onFocus={() => setShowCustomerDropdown(true)}
-                        />
-                        {selectedCustomerId && (
-                          <button 
-                            className="absolute right-4 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
-                            onClick={() => { setSelectedCustomerId(""); setCustomerSearch(""); }}
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-
-                      {showCustomerDropdown && !selectedCustomerId && (
-                        <div className="absolute top-full left-0 w-full mt-2 glass rounded-2xl shadow-2xl z-[120] max-h-[300px] overflow-y-auto border border-white/10 no-sb">
-                          {customers
-                            .filter(c => {
-                              if (!customerSearch) return true;
-                              const searchLower = customerSearch.toLowerCase();
-                              const nameLower = (c.name || '').toLowerCase();
-                              const phoneLower = (c.phone || '').toLowerCase();
-                              
-                              const words = searchLower.split(/\s+/).filter(w => w.length > 0);
-                              return words.every(word => nameLower.includes(word) || phoneLower.includes(word));
-                            })
-                            .sort((a, b) => {
-                              if (!customerSearch) return 0;
-                              const searchLower = customerSearch.toLowerCase();
-                              const aName = (a.name || '').toLowerCase();
-                              const bName = (b.name || '').toLowerCase();
-                              
-                              const aExact = aName === searchLower || a.phone === searchLower;
-                              const bExact = bName === searchLower || b.phone === searchLower;
-                              if (aExact && !bExact) return -1;
-                              if (!aExact && bExact) return 1;
-                              
-                              const aStarts = aName.startsWith(searchLower) || (a.phone || '').startsWith(searchLower);
-                              const bStarts = bName.startsWith(searchLower) || (b.phone || '').startsWith(searchLower);
-                              if (aStarts && !bStarts) return -1;
-                              if (!aStarts && bStarts) return 1;
-                              
-                              return aName.localeCompare(bName);
-                            })
-                            .map(c => (
-                              <button
-                                key={c.id}
-                                className="w-full text-left p-4 hover:bg-white/5 border-b border-white/5 last:border-0 flex justify-between items-center group transition-colors"
-                                onClick={() => {
-                                  setSelectedCustomerId(c.id);
-                                  setCustomerSearch("");
-                                  setShowCustomerDropdown(false);
-                                }}
-                              >
-                                <div>
-                                  <p className="text-sm font-bold text-white group-hover:text-amber-400 transition-colors">{c.name}</p>
-                                  <p className="text-[10px] text-white/40 font-medium">{c.phone}</p>
-                                </div>
-                                <div className="text-right">
-                                  <p className="text-xs font-black text-rose-400">₨{c.currentBalance}</p>
-                                </div>
-                              </button>
-                            ))}
-                          {customers.length === 0 && (
-                            <div className="p-8 text-center text-white/20">No customers found</div>
-                          )}
                         </div>
                       )}
                     </div>
                   </div>
+                );
+              })}
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <label style={{ fontSize: '11px', color: 'rgba(255,255,255,0.4)', fontWeight: 700, textTransform: 'uppercase' }}>Payment Amount (₨)</label>
-                    <input
-                      type="number"
-                      className="search-bar"
-                      style={{ width: '100%', padding: '14px', borderRadius: '16px', fontSize: '16px', fontWeight: 700 }}
-                      placeholder="Enter amount..."
-                      value={paymentAmount}
-                      onChange={(e) => setPaymentAmount(e.target.value)}
-                    />
-                  </div>
+            {!productsQuery.isLoading && filteredProducts.length === 0 && (
+              <div className="col-span-full py-16 text-center space-y-2">
+                <ShoppingBag className="w-10 h-10 mx-auto text-muted-foreground/30" />
+                <p className="text-sm font-bold text-muted-foreground">No matching products found</p>
+              </div>
+            )}
+          </div>
+        </div>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <label style={{ fontSize: '11px', color: 'rgba(255,255,255,0.4)', fontWeight: 700, textTransform: 'uppercase' }}>Note (Optional)</label>
-                    <textarea
-                      className="search-bar"
-                      style={{ width: '100%', padding: '14px', borderRadius: '16px', fontSize: '14px', minHeight: '100px', resize: 'none' }}
-                      placeholder="Add a note..."
-                      value={paymentNote}
-                      onChange={(e) => setPaymentNote(e.target.value)}
-                    />
-                  </div>
+        {/* RIGHT — Cart & Checkout */}
+        <div className="bg-card/90 border border-border/60 rounded-3xl flex flex-col overflow-hidden max-h-[85vh] lg:max-h-[calc(100vh-8.5rem)]">
+          {/* Header + Mode Switcher */}
+          <div className="p-4 border-b border-border/50 space-y-3 bg-muted/20">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/20 text-amber-400 flex items-center justify-center">
+                  <ShoppingCart className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-black text-foreground">
+                    {isPaymentOnly ? 'Collect Udhar' : 'Current Bill'}
+                  </h2>
+                  <p className="text-[11px] font-semibold text-muted-foreground">
+                    {isPaymentOnly
+                      ? 'Direct customer payment'
+                      : `${cart.length} item${cart.length !== 1 ? 's' : ''} · ${formatRs(subtotal)}`}
+                  </p>
+                </div>
+              </div>
 
+              {!isPaymentOnly && cart.length > 0 && (
+                <div className="flex items-center gap-1.5">
                   <button
-                    onClick={handlePaymentOnly}
-                    disabled={loading}
-                    className="btn-rose syne"
-                    style={{ width: '100%', padding: '16px', borderRadius: '18px', fontSize: '15px', fontWeight: 800, marginTop: 'auto' }}
+                    type="button"
+                    onClick={handleHoldBill}
+                    title="Hold current bill"
+                    className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-300 border border-amber-500/25 text-[11px] font-bold flex items-center gap-1 hover:bg-amber-500/25"
                   >
-                    {loading ? "Processing..." : "Record Payment ₨" + (paymentAmount || "0")}
+                    <PauseCircle className="w-3.5 h-3.5" />
+                    Hold
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCart([]);
+                      setDiscount(0);
+                    }}
+                    title="Clear cart"
+                    className="p-1.5 rounded-xl hover:bg-rose-500/15 text-muted-foreground hover:text-rose-400"
+                  >
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Footer — Checkout */}
-            {!isPaymentOnly && (
-            <div
-              style={{
-                padding: '16px 18px 20px',
-                borderTop: '1px solid rgba(255,255,255,0.06)',
-                background: 'rgba(0,0,0,0.2)',
-                display: 'flex', flexDirection: 'column', gap: '14px',
-              }}
-            >
-              {/* Payment type toggle */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+            {/* 3-Way Segmented Toggle */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-background/60 rounded-2xl border border-border/50">
+              <button
+                type="button"
+                onClick={() => setSaleMode('cash')}
+                className={`py-2 px-2 rounded-xl text-[11px] font-black uppercase flex items-center justify-center gap-1.5 transition-all ${
+                  saleMode === 'cash'
+                    ? 'bg-amber-500 text-black shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Banknote className="w-3.5 h-3.5" />
+                Cash
+              </button>
+              <button
+                type="button"
+                onClick={() => setSaleMode('udhar')}
+                className={`py-2 px-2 rounded-xl text-[11px] font-black uppercase flex items-center justify-center gap-1.5 transition-all ${
+                  saleMode === 'udhar'
+                    ? 'bg-rose-500 text-white shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <CreditCard className="w-3.5 h-3.5" />
+                Udhar
+              </button>
+              <button
+                type="button"
+                onClick={() => setSaleMode('payment')}
+                className={`py-2 px-2 rounded-xl text-[11px] font-black uppercase flex items-center justify-center gap-1.5 transition-all ${
+                  saleMode === 'payment'
+                    ? 'bg-emerald-500 text-black shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Wallet className="w-3.5 h-3.5" />
+                Pay Udhar
+              </button>
+            </div>
+          </div>
+
+          {/* Body */}
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
+            {isPaymentOnly ? (
+              <div className="space-y-4 p-1">
+                {/* Customer Picker for Direct Payment */}
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-black uppercase tracking-wider text-muted-foreground">
+                    Customer
+                  </label>
+                  <CustomerSearchPicker
+                    selectedCustomer={selectedCustomer}
+                    customerSearch={customerSearch}
+                    setCustomerSearch={setCustomerSearch}
+                    setSelectedCustomerId={setSelectedCustomerId}
+                    showDropdown={showCustomerDropdown}
+                    setShowDropdown={setShowCustomerDropdown}
+                    filteredCustomers={filteredCustomers}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-black uppercase tracking-wider text-muted-foreground">
+                    Payment Amount (Rs.)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    className="w-full bg-background border border-border/60 rounded-2xl px-4 py-3 text-base font-black text-emerald-400 outline-none focus:ring-2 focus:ring-emerald-500/40"
+                    placeholder="Enter received amount..."
+                    value={paymentAmount}
+                    onChange={(e) => setPaymentAmount(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-black uppercase tracking-wider text-muted-foreground">
+                    Note (Optional)
+                  </label>
+                  <textarea
+                    className="w-full bg-background border border-border/60 rounded-2xl px-4 py-3 text-sm text-foreground outline-none focus:ring-2 focus:ring-emerald-500/40 resize-none min-h-[84px]"
+                    placeholder="Cash received by hand / bank transfer..."
+                    value={paymentNote}
+                    onChange={(e) => setPaymentNote(e.target.value)}
+                  />
+                </div>
+
                 <button
-                  onClick={() => setIsUdhar(false)}
-                  className={`pay-toggle ${!isUdhar ? 'active-cash' : ''}`}
-                  style={{
-                    padding: '10px 8px', borderRadius: '14px', cursor: 'pointer',
-                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '5px',
-                  }}
+                  type="button"
+                  onClick={handlePaymentOnly}
+                  disabled={loading}
+                  className="w-full py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-sm uppercase tracking-wider disabled:opacity-50"
                 >
-                  <Banknote style={{ width: '16px', height: '16px' }} />
-                  <span style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase' }}>Cash Sale</span>
-                </button>
-                <button
-                  onClick={() => setIsUdhar(true)}
-                  className={`pay-toggle ${isUdhar ? 'active-udhar' : ''}`}
-                  style={{
-                    padding: '10px 8px', borderRadius: '14px', cursor: 'pointer',
-                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '5px',
-                  }}
-                >
-                  <CreditCard style={{ width: '16px', height: '16px' }} />
-                  <span style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase' }}>Udhar Entry</span>
+                  {loading ? 'Processing...' : `Record Payment ${paymentAmount ? formatRs(parseFloat(paymentAmount) || 0) : ''}`}
                 </button>
               </div>
+            ) : cart.length === 0 ? (
+              <div className="h-full min-h-[200px] flex flex-col items-center justify-center text-center gap-2 py-8">
+                <ShoppingCart className="w-10 h-10 text-muted-foreground/25" />
+                <p className="text-sm font-bold text-muted-foreground">Cart is empty</p>
+                <p className="text-xs text-muted-foreground/60">Tap any product or press F2 to search</p>
+              </div>
+            ) : (
+              cart.map((item) => {
+                const isWeight = WEIGHT_UNITS.has(item.unit);
+                const UnitIcon =
+                  item.unit === 'kg'
+                    ? Scale
+                    : item.unit === 'liter' || item.unit === 'litre'
+                      ? Milk
+                      : item.unit === 'packet'
+                        ? Box
+                        : Hash;
 
-              {/* Customer select (Udhar) */}
-              {isUdhar && (
-                <div style={{ animation: 'fadeUp 0.2s ease' }}>
-                  <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)', marginBottom: '6px' }}>
-                    Select Customer
-                  </p>
-                  <div className="relative">
-                    <div className="relative">
-                      <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-white/30" />
-                      <input
-                        type="text"
-                        className="search-bar"
-                        style={{ width: '100%', borderRadius: '14px', padding: '11px 11px 11px 40px', fontSize: '13px', fontWeight: 600 }}
-                        placeholder="Search customer..."
-                        value={selectedCustomerId ? (customers.find(c => c.id === selectedCustomerId)?.name || '') : customerSearch}
-                        onChange={(e) => {
-                          setCustomerSearch(e.target.value);
-                          setSelectedCustomerId("");
-                          setShowCustomerDropdown(true);
-                        }}
-                        onFocus={() => setShowCustomerDropdown(true)}
-                      />
-                      {selectedCustomerId && (
-                        <button 
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
-                          onClick={() => { setSelectedCustomerId(""); setCustomerSearch(""); }}
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl p-3 bg-background/60 border border-border/50 space-y-2.5"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                        <UnitIcon className="w-4 h-4" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-bold text-foreground truncate">{item.name}</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          {formatRs(item.salePrice)} / {item.unit}
+                        </p>
+                      </div>
+                      <p className="text-sm font-black text-amber-400 shrink-0">
+                        {formatRs(item.salePrice * item.quantity)}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => removeFromCart(item.id)}
+                        aria-label={`Remove ${item.name}`}
+                        className="p-1 text-muted-foreground hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
 
-                    {showCustomerDropdown && !selectedCustomerId && (
-                      <div className="absolute bottom-full left-0 w-full mb-2 glass rounded-2xl shadow-2xl z-[120] max-h-[250px] overflow-y-auto border border-white/10 no-sb">
-                        {customers
-                          .filter(c => {
-                            if (!customerSearch) return true;
-                            const searchLower = customerSearch.toLowerCase();
-                            const nameLower = (c.name || '').toLowerCase();
-                            const phoneLower = (c.phone || '').toLowerCase();
-                            
-                            const words = searchLower.split(/\s+/).filter(w => w.length > 0);
-                            return words.every(word => nameLower.includes(word) || phoneLower.includes(word));
-                          })
-                          .sort((a, b) => {
-                            if (!customerSearch) return 0;
-                            const searchLower = customerSearch.toLowerCase();
-                            const aName = (a.name || '').toLowerCase();
-                            const bName = (b.name || '').toLowerCase();
-                            
-                            const aExact = aName === searchLower || a.phone === searchLower;
-                            const bExact = bName === searchLower || b.phone === searchLower;
-                            if (aExact && !bExact) return -1;
-                            if (!aExact && bExact) return 1;
-                            
-                            const aStarts = aName.startsWith(searchLower) || (a.phone || '').startsWith(searchLower);
-                            const bStarts = bName.startsWith(searchLower) || (b.phone || '').startsWith(searchLower);
-                            if (aStarts && !bStarts) return -1;
-                            if (!aStarts && bStarts) return 1;
-                            
-                            return aName.localeCompare(bName);
-                          })
-                          .map(c => (
-                            <button
-                              key={c.id}
-                              className="w-full text-left p-3 hover:bg-white/5 border-b border-white/5 last:border-0 flex justify-between items-center group transition-colors"
-                              onClick={() => {
-                                setSelectedCustomerId(c.id);
-                                setCustomerSearch("");
-                                setShowCustomerDropdown(false);
-                              }}
-                            >
-                              <div>
-                                <p className="text-xs font-bold text-white group-hover:text-amber-400 transition-colors">{c.name}</p>
-                                <p className="text-[9px] text-white/40 font-medium">{c.phone}</p>
-                              </div>
-                              <div className="text-right">
-                                <p className="text-[10px] font-black text-rose-400">₨{c.currentBalance}</p>
-                              </div>
-                            </button>
-                          ))}
+                    {/* Quick Presets */}
+                    <div className="flex flex-wrap gap-1">
+                      {(isWeight ? [0.25, 0.5, 1, 2, 5] : [1, 2, 5, 10, 12]).map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => updateQuantity(item.id, v, undefined, item.stock)}
+                          className="px-2 py-0.5 rounded-md bg-muted/70 hover:bg-amber-500/20 text-[10px] font-bold text-muted-foreground hover:text-amber-300"
+                        >
+                          {isWeight
+                            ? item.unit === 'liter' || item.unit === 'litre' || item.unit === 'bottle'
+                              ? `${v}L`
+                              : v >= 1
+                                ? `${v}kg`
+                                : `${v * 1000}g`
+                            : `${v}`}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Qty / Price Stepper */}
+                    <div className="flex items-center justify-between pt-2 border-t border-border/30 gap-2">
+                      <div className="flex items-center gap-1 bg-card rounded-xl p-1 border border-border/50">
+                        <button
+                          type="button"
+                          onClick={() => updateQuantity(item.id, item.quantity - (isWeight ? 0.1 : 1))}
+                          className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground hover:text-amber-400"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <div className="flex items-center gap-1 px-1">
+                          <button
+                            type="button"
+                            onClick={() => toggleMode(item.id)}
+                            className="px-1.5 py-0.5 rounded bg-muted text-[9px] font-black uppercase text-amber-400"
+                            title="Switch between Qty and Rs Price entry"
+                          >
+                            {item.mode === 'price' ? 'Rs' : item.unit}
+                          </button>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            className="w-14 text-center bg-transparent text-xs font-black text-amber-300 outline-none"
+                            value={item.rawQty !== undefined ? item.rawQty : String(item.quantity)}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const num = parseFloat(val);
+                              if (val.trim() === '' || val.endsWith('.') || Number.isNaN(num) || num <= 0) {
+                                updateQuantity(item.id, null, val, item.stock);
+                              } else if (item.mode === 'price') {
+                                updateQuantity(
+                                  item.id,
+                                  item.salePrice > 0 ? num / item.salePrice : item.quantity,
+                                  val,
+                                  item.stock
+                                );
+                              } else {
+                                updateQuantity(item.id, num, val, item.stock);
+                              }
+                            }}
+                            onBlur={() => commitRawInputOnBlur(item)}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => addToCart(item)}
+                          className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground hover:text-amber-400"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
                       </div>
-                    )}
+
+                      <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300">
+                        {item.quantity.toFixed(isWeight ? 2 : 0)} {item.unit}
+                      </span>
+                    </div>
                   </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Checkout Footer */}
+          {!isPaymentOnly && (
+            <div className="p-4 border-t border-border/50 bg-muted/20 space-y-3">
+              {isUdhar && (
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black uppercase tracking-wider text-rose-300">
+                    Udhar Customer *
+                  </label>
+                  <CustomerSearchPicker
+                    selectedCustomer={selectedCustomer}
+                    customerSearch={customerSearch}
+                    setCustomerSearch={setCustomerSearch}
+                    setSelectedCustomerId={setSelectedCustomerId}
+                    showDropdown={showCustomerDropdown}
+                    setShowDropdown={setShowCustomerDropdown}
+                    filteredCustomers={filteredCustomers}
+                    dropUp
+                  />
                 </div>
               )}
 
-              {/* Discount */}
-              <div
-                style={{
-                  display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                  background: 'rgba(255,255,255,0.02)',
-                  border: '1px solid rgba(255,255,255,0.06)',
-                  borderRadius: '14px', padding: '10px 14px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Tag style={{ width: '14px', height: '14px', color: 'rgba(255,255,255,0.3)' }} />
-                  <div>
-                    <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)' }}>
-                      Discount (₨)
-                    </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="rounded-2xl bg-background/70 border border-border/50 px-3 py-2">
+                  <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-muted-foreground">
+                    <Tag className="w-3 h-3" />
+                    Discount (Rs)
+                  </div>
+                  <input
+                    type="number"
+                    min="0"
+                    max={subtotal}
+                    step="1"
+                    placeholder="0"
+                    className="w-full bg-transparent text-base font-black text-amber-300 outline-none mt-0.5"
+                    value={discount || ''}
+                    onChange={(e) => setDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
+                  />
+                </div>
+
+                {isUdhar ? (
+                  <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 px-3 py-2">
+                    <p className="text-[10px] font-bold uppercase text-rose-300">Paid Now (Rs)</p>
                     <input
                       type="number"
                       min="0"
-                      step="1"
+                      max={total}
                       placeholder="0"
-                      className="syne"
-                      style={{
-                        background: 'transparent', border: 'none', outline: 'none',
-                        fontSize: '16px', fontWeight: 700,
-                        color: '#fcd34d', width: '80px', marginTop: '1px',
-                      }}
-                      value={discount || ''}
-                      onChange={e => setDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
+                      className="w-full bg-transparent text-base font-black text-foreground outline-none mt-0.5"
+                      value={paidAmount || ''}
+                      onChange={(e) => setPaidAmount(Math.max(0, parseFloat(e.target.value) || 0))}
                     />
                   </div>
-                </div>
+                ) : (
+                  <div className="rounded-2xl bg-background/70 border border-border/50 px-3 py-2 flex flex-col justify-center items-end">
+                    <span className="text-[10px] font-bold uppercase text-muted-foreground">Total Qty</span>
+                    <span className="text-base font-black text-foreground">
+                      {cart.reduce((acc, i) => acc + i.quantity, 0).toFixed(1)}
+                    </span>
+                  </div>
+                )}
               </div>
 
-              {isUdhar && (
-                <div 
-                  className="fade-up"
-                  style={{
-                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                    background: 'rgba(244,63,94,0.08)',
-                    border: '1px solid rgba(244,63,94,0.3)',
-                    borderRadius: '14px', padding: '10px 14px',
-                  }}
-                >
-                  <div>
-                    <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(244,63,94,0.7)' }}>
-                      Amount Paid Now (₨)
-                    </p>
-                    <input
-                      type="number"
-                      className="syne"
-                      style={{
-                        background: 'transparent', border: 'none', outline: 'none',
-                        fontSize: '16px', fontWeight: 700,
-                        color: '#fff', width: '100px', marginTop: '1px',
-                      }}
-                      value={paidAmount}
-                      onChange={e => setPaidAmount(parseFloat(e.target.value) || 0)}
-                    />
-                  </div>
-                  <div style={{ textAlign: 'right' }}>
-                    <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(244,63,94,0.7)' }}>
-                      Remaining Udhar
-                    </p>
-                    <p style={{ fontSize: '16px', fontWeight: 800, color: '#fb7185' }}>
-                      ₨{(total - paidAmount).toFixed(0)}
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {/* Total */}
-              <div
-                style={{
-                  display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between',
-                  padding: '4px 2px',
-                }}
-              >
+              <div className="flex items-end justify-between px-1">
                 <div>
-                  <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)', marginBottom: '4px' }}>
-                    Total Amount
+                  <p className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">
+                    {isUdhar ? 'Remaining Udhar' : 'Total Payable'}
                   </p>
-                  {discount > 0 && (
-                    <p style={{ fontSize: '12px', color: 'rgba(255,255,255,0.25)', textDecoration: 'line-through', marginBottom: '2px', fontWeight: 600 }}>
-                      ₨{subtotal.toFixed(0)}
-                    </p>
+                  {safeDiscount > 0 && (
+                    <p className="text-xs text-muted-foreground line-through">{formatRs(subtotal)}</p>
                   )}
-                  <p className={`${isUdhar ? 'total-amount-rose' : 'total-amount'}`} style={{ fontSize: '36px', fontWeight: 700, lineHeight: 1 }}>
-                    ₨{total.toFixed(0)}
+                  <p className={`text-3xl font-black leading-none ${isUdhar ? 'text-rose-400' : 'text-amber-400'}`}>
+                    {formatRs(isUdhar ? Math.max(0, total - (paidAmount || 0)) : total)}
                   </p>
                 </div>
-                <div style={{ textAlign: 'right', marginBottom: '4px' }}>
-                  <p className="syne" style={{ fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', color: 'rgba(255,255,255,0.4)', marginBottom: '4px' }}>
-                    Items
-                  </p>
-                  <p className="syne" style={{ fontSize: '22px', fontWeight: 700, color: 'rgba(255,255,255,0.8)' }}>
-                    {cart.reduce((acc, i) => acc + i.quantity, 0).toFixed(1)}
-                  </p>
-                </div>
+                {isUdhar && safeDiscount > 0 && (
+                  <span className="text-xs font-bold text-amber-300">Bill: {formatRs(total)}</span>
+                )}
               </div>
-              {/* Checkout button */}
+
               <button
+                type="button"
                 disabled={loading || cart.length === 0}
                 onClick={handleCheckout}
-                className={`${isUdhar ? 'btn-rose' : 'btn-amber'}`}
-                style={{
-                  width: '100%', padding: '16px',
-                  borderRadius: '16px', border: 'none', cursor: cart.length === 0 ? 'not-allowed' : 'pointer',
-                  fontSize: '14px', fontWeight: 700,
-                  textTransform: 'uppercase',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
-                  opacity: cart.length === 0 ? 0.4 : 1,
-                }}
+                className={`w-full py-3.5 rounded-2xl font-black text-sm uppercase tracking-wider flex items-center justify-center gap-2 transition-all disabled:opacity-40 ${
+                  isUdhar
+                    ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 text-black'
+                }`}
               >
-                {loading ? (
-                  'Processing…'
-                ) : (
-                  <>
-                    {isUdhar ? 'Confirm Udhar' : 'Finish Sale'}
-                    <ChevronRight style={{ width: '16px', height: '16px' }} />
-                  </>
-                )}
+                {loading ? 'Processing...' : isUdhar ? 'Confirm Udhar (Ctrl+Enter)' : 'Complete Sale (Ctrl+Enter)'}
+                <ChevronRight className="w-4 h-4" />
               </button>
             </div>
+          )}
+        </div>
+      </div>
+
+      {/* Held Bills Modal */}
+      {showHeldModal && (
+        <div
+          className="no-print fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowHeldModal(false)}
+        >
+          <div
+            className="w-full max-w-md bg-card border border-border rounded-3xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-black">Held Bills ({heldBills.length})</h3>
+              <button type="button" onClick={() => setShowHeldModal(false)} className="p-2 rounded-xl hover:bg-muted">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {heldBills.length === 0 ? (
+              <p className="text-sm text-muted-foreground py-8 text-center">No bills are currently held.</p>
+            ) : (
+              <div className="space-y-2.5 max-h-80 overflow-y-auto">
+                {heldBills.map((bill) => {
+                  const billSum = bill.cart.reduce((s, i) => s + i.salePrice * i.quantity, 0);
+                  return (
+                    <div
+                      key={bill.id}
+                      className="flex items-center justify-between p-3 rounded-2xl bg-background/70 border border-border/50"
+                    >
+                      <div>
+                        <p className="text-sm font-bold">{bill.label}</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          {bill.cart.length} items · {formatRs(Math.max(0, billSum - bill.discount))}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleResumeHeldBill(bill)}
+                          className="px-3 py-1.5 rounded-xl bg-amber-500 text-black text-xs font-black"
+                        >
+                          Resume
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHeldBill(bill.id)}
+                          className="p-1.5 rounded-xl text-muted-foreground hover:text-rose-400"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>
+      )}
+
+      {/* Post-Sale Digital Receipt & Print Slip */}
+      {receipt && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setReceipt(null)}
+        >
+          <div
+            className="w-full max-w-md bg-card border border-border rounded-3xl p-6 space-y-4 shadow-2xl print:shadow-none print:border-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="no-print flex items-center justify-between">
+              <div className="flex items-center gap-2 text-emerald-400">
+                <CheckCircle2 className="w-5 h-5" />
+                <h3 className="text-base font-black">Receipt Ready</h3>
+              </div>
+              <button type="button" onClick={() => setReceipt(null)} className="p-2 rounded-xl hover:bg-muted">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-background p-4 border border-border/60 space-y-3 text-xs font-mono">
+              <div className="text-center border-b border-dashed border-border pb-2">
+                <p className="font-black text-sm">STORE MANAGEMENT RECEIPT</p>
+                <p className="text-[11px] text-muted-foreground">{formatDatePK(receipt.createdAt)}</p>
+                {receipt.customerName && <p className="font-bold mt-1">Customer: {receipt.customerName}</p>}
+              </div>
+
+              {receipt.items.length > 0 && (
+                <div className="space-y-1.5 border-b border-dashed border-border pb-2">
+                  {receipt.items.map((item, idx) => (
+                    <div key={idx} className="flex justify-between gap-2">
+                      <span className="truncate">
+                        {item.name} ({item.quantity} {item.unit})
+                      </span>
+                      <span className="font-bold shrink-0">{formatRs(item.quantity * item.priceAtTime)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1">
+                {receipt.discount > 0 && (
+                  <>
+                    <div className="flex justify-between text-muted-foreground">
+                      <span>Subtotal</span>
+                      <span>{formatRs(receipt.subtotal)}</span>
+                    </div>
+                    <div className="flex justify-between text-amber-400">
+                      <span>Discount</span>
+                      <span>-{formatRs(receipt.discount)}</span>
+                    </div>
+                  </>
+                )}
+                <div className="flex justify-between text-sm font-black pt-1">
+                  <span>{receipt.kind === 'payment' ? 'Payment Received' : 'Net Total'}</span>
+                  <span>{formatRs(receipt.total)}</span>
+                </div>
+                {receipt.kind === 'udhar' && receipt.paidNow !== undefined && (
+                  <div className="flex justify-between text-rose-400 font-bold">
+                    <span>Added to Udhar</span>
+                    <span>{formatRs(Math.max(0, receipt.total - receipt.paidNow))}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="no-print flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-black uppercase flex items-center justify-center gap-1.5"
+              >
+                <Printer className="w-4 h-4" />
+                Print
+              </button>
+              {whatsappReceiptLink && (
+                <a
+                  href={whatsappReceiptLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-500 text-black text-xs font-black uppercase flex items-center justify-center gap-1.5"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  WhatsApp
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setReceipt(null)}
+                className="px-4 py-2.5 rounded-xl bg-muted text-foreground text-xs font-black uppercase"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface CustomerSearchPickerProps {
+  selectedCustomer?: Customer;
+  customerSearch: string;
+  setCustomerSearch: (v: string) => void;
+  setSelectedCustomerId: (id: string) => void;
+  showDropdown: boolean;
+  setShowDropdown: (v: boolean) => void;
+  filteredCustomers: Customer[];
+  dropUp?: boolean;
+}
+
+function CustomerSearchPicker({
+  selectedCustomer,
+  customerSearch,
+  setCustomerSearch,
+  setSelectedCustomerId,
+  showDropdown,
+  setShowDropdown,
+  filteredCustomers,
+  dropUp = false,
+}: CustomerSearchPickerProps) {
+  return (
+    <div className="relative">
+      <div className="relative">
+        <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          className="w-full bg-background border border-border/60 rounded-2xl pl-9 pr-9 py-2.5 text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-rose-500/40"
+          placeholder="Search customer by name or phone..."
+          value={selectedCustomer ? selectedCustomer.name : customerSearch}
+          onChange={(e) => {
+            setCustomerSearch(e.target.value);
+            setSelectedCustomerId('');
+            setShowDropdown(true);
+          }}
+          onFocus={() => setShowDropdown(true)}
+        />
+        {selectedCustomer && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedCustomerId('');
+              setCustomerSearch('');
+            }}
+            aria-label="Clear selected customer"
+            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
-    </>
+
+      {showDropdown && !selectedCustomer && (
+        <div
+          className={`absolute left-0 w-full bg-card border border-border rounded-2xl shadow-2xl z-40 max-h-56 overflow-y-auto ${
+            dropUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+          }`}
+        >
+          {filteredCustomers.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => {
+                setSelectedCustomerId(c.id);
+                setCustomerSearch('');
+                setShowDropdown(false);
+              }}
+              className="w-full text-left px-3.5 py-2.5 hover:bg-muted/60 border-b border-border/30 last:border-0 flex items-center justify-between"
+            >
+              <div>
+                <p className="text-xs font-bold text-foreground">{c.name}</p>
+                <p className="text-[10px] text-muted-foreground">{c.phone}</p>
+              </div>
+              <span className="text-xs font-black text-rose-400">{formatRs(c.currentBalance)}</span>
+            </button>
+          ))}
+          {filteredCustomers.length === 0 && (
+            <p className="p-4 text-center text-xs text-muted-foreground">No matching customers</p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

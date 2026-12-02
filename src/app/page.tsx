@@ -6,15 +6,16 @@ import { useAuthStore } from '@/store/authStore';
 
 export default function Home() {
   const router = useRouter();
-  const { user } = useAuthStore();
+  const { user, hydrated } = useAuthStore();
 
   useEffect(() => {
+    if (!hydrated) return;
     if (user) {
-      router.push('/admin');
+      router.replace('/admin');
     } else {
-      router.push('/login');
+      router.replace('/login');
     }
-  }, [user, router]);
+  }, [user, hydrated, router]);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background">
@@ -25,7 +26,9 @@ export default function Home() {
           </svg>
         </div>
         <h1 className="text-2xl font-black tracking-tighter">FRESHMART ADMIN</h1>
-        <p className="text-muted-foreground animate-pulse">Redirecting to login...</p>
+        <p className="text-muted-foreground animate-pulse">
+          {!hydrated ? 'Restoring session...' : user ? 'Opening Admin Dashboard...' : 'Redirecting to login...'}
+        </p>
       </div>
     </div>
   );

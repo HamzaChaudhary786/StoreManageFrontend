@@ -39,6 +39,13 @@ export const SCANNER_LABELS: Record<ScannerLang, {
   apiKeyMissingDesc: string;
   saveKeyBtn: string;
   savingKeyBtn: string;
+  selectAllBtn: string;
+  deselectAllBtn: string;
+  addMissedLine: string;
+  groupTotalLabel: string;
+  unitLabel: string;
+  paymentReceivedLabel: string;
+  noteLabel: string;
 }> = {
   en: {
     title: 'AI Udhar Book Scanner',
@@ -79,6 +86,13 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     apiKeyMissingDesc: 'Paste & save your Gemini API key once below — it stays saved permanently on the backend for both Website and Mobile.',
     saveKeyBtn: 'Save Permanently',
     savingKeyBtn: 'Saving...',
+    selectAllBtn: 'Select All',
+    deselectAllBtn: 'Deselect All',
+    addMissedLine: 'Add Missed Line',
+    groupTotalLabel: 'Group Total (Rs.):',
+    unitLabel: 'Unit',
+    paymentReceivedLabel: 'Payment Received (Rs.)',
+    noteLabel: 'Note',
   },
   roman: {
     title: 'AI Udhar Book Scanner',
@@ -119,6 +133,13 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     apiKeyMissingDesc: 'Neeche Gemini API Key ek bar paste kar ke Save dabayein — yeh hamesha ke liye server par save ho jayegi, Website aur Mobile dono pe bar bar nahi lagani paregi.',
     saveKeyBtn: 'Ek Bar Save Karein',
     savingKeyBtn: 'Save ho raha hai...',
+    selectAllBtn: 'Sab Select Karein',
+    deselectAllBtn: 'Sab Unselect Karein',
+    addMissedLine: 'Chooti Line Likhein',
+    groupTotalLabel: 'Group Total (Rs.):',
+    unitLabel: 'Unit',
+    paymentReceivedLabel: 'Wasool Shuda Raqam (Rs.)',
+    noteLabel: 'Note',
   },
   urdu: {
     title: 'AI ادھار بک سکینر',
@@ -159,5 +180,12 @@ export const SCANNER_LABELS: Record<ScannerLang, {
     apiKeyMissingDesc: 'نیچے Gemini API Key ایک بار پیسٹ کر کے محفوظ کریں — یہ ویب سائٹ اور موبائل دونوں پر ہمیشہ کے لیے محفوظ ہو جائے گی۔',
     saveKeyBtn: 'ہمیشہ کے لیے محفوظ کریں',
     savingKeyBtn: 'محفوظ ہو رہا ہے...',
+    selectAllBtn: 'سب منتخب کریں',
+    deselectAllBtn: 'سب غیر منتخب کریں',
+    addMissedLine: 'نئی لائن شامل کریں',
+    groupTotalLabel: 'کل مجموعہ (روپے):',
+    unitLabel: 'اکائی',
+    paymentReceivedLabel: 'وصول شدہ رقم (روپے)',
+    noteLabel: 'نوٹ',
   },
 };
